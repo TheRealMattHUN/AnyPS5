@@ -3740,6 +3740,13 @@ void ValidatePushedImageData(const CompiledShader& shader) {
     ValidateRuntimeResources(shader, std::as_bytes(std::span(program.pushConstants)).first(size));
 }
 
+std::optional<bool> StageNeedsUpdateAfterBind(const Context& context, std::uint64_t storageBuffers, std::uint64_t resources) {
+    if (storageBuffers <= context.limits.maxPerStageDescriptorStorageBuffers && resources <= context.limits.maxPerStageResources) return false;
+    const auto& indexed = context.descriptorIndexingLimits;
+    if (context.storageBufferUpdateAfterBind && storageBuffers <= indexed.maxPerStageDescriptorUpdateAfterBindStorageBuffers && resources <= indexed.maxPerStageUpdateAfterBindResources) return true;
+    return std::nullopt;
+}
+
 }
 
 void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, const ColorTarget* target, std::uint32_t colorAttachments, std::uint64_t indexAddress, std::size_t indexBytes) {
@@ -3792,10 +3799,9 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
             const auto firstSampler = samplers.size();
             const auto firstDeferred = deferredImages.size();
             const auto requireStageLimits = [&] {
-                if (stageStorageBuffers <= context.limits.maxPerStageDescriptorStorageBuffers && stageResources <= context.limits.maxPerStageResources) return;
-                const auto& limits = context.descriptorIndexingLimits;
-                Require(context.storageBufferUpdateAfterBind && stageStorageBuffers <= limits.maxPerStageDescriptorUpdateAfterBindStorageBuffers && stageResources <= limits.maxPerStageUpdateAfterBindResources, "shader descriptors exceed per-stage limits");
-                updateAfterBind = true;
+                const auto needed = StageNeedsUpdateAfterBind(context, stageStorageBuffers, stageResources);
+                Require(needed.has_value(), "shader descriptors exceed per-stage limits");
+                updateAfterBind |= *needed;
             };
             for (const auto& binding : shader.program->bindings) {
                 Require(binding.descriptorSet == ShaderRecompiler::RuntimeAbi::DescriptorSet || (shader.stage == ShaderRecompiler::ShaderStage::Fragment && binding.descriptorSet == ShaderRecompiler::RuntimeAbi::FragmentDescriptorSet), "unexpected descriptor set: a shader resource must use its stage's descriptor set");
@@ -4119,8 +4125,9 @@ SetLayoutPlan PlanSetLayouts(const Context& context, std::span<const CompiledSha
     for (const auto& shader : shaders) {
         Require(shader.program != nullptr, "missing compiled shader");
         const VkShaderStageFlags flags = VulkanStage(shader.stage);
-        std::uint64_t stageStorageBuffers = 0;
-        std::uint64_t stageResources = shader.stage == ShaderRecompiler::ShaderStage::Fragment ? colorAttachments : 0u;
+        const std::uint64_t heapHeader = shader.program->bindlessHeap ? 1u : 0u;
+        std::uint64_t stageStorageBuffers = heapHeader;
+        std::uint64_t stageResources = heapHeader + (shader.stage == ShaderRecompiler::ShaderStage::Fragment ? colorAttachments : 0u);
         plan.builderFits &= stageResources <= limits.maxPerStageResources;
         for (const auto& binding : shader.program->bindings) {
             const auto set = ResourceBindingSet(split, binding.binding);
@@ -4155,11 +4162,12 @@ SetLayoutPlan PlanSetLayouts(const Context& context, std::span<const CompiledSha
                 stageStorageBuffers += binding.count;
                 storageBuffers += binding.count;
             }
-            if (stageStorageBuffers > limits.maxPerStageDescriptorStorageBuffers || stageResources > limits.maxPerStageResources) updateAfterBind = true;
             descriptions[set].push_back({binding.binding, type, binding.count, flags, nullptr});
             bindingFlags[set].push_back(0);
         }
-        if (!context.storageBufferUpdateAfterBind) plan.builderFits &= stageStorageBuffers <= limits.maxPerStageDescriptorStorageBuffers;
+        const auto needed = StageNeedsUpdateAfterBind(context, stageStorageBuffers, stageResources);
+        plan.builderFits &= needed.has_value();
+        updateAfterBind |= needed.value_or(true);
     }
     for (std::size_t set = 0; set < storageTableFlags.size(); ++set) {
         if (storageTableFlags[set] == 0) continue;
