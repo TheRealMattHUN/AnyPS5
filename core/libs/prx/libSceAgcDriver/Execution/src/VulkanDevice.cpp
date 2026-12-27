@@ -6141,37 +6141,6 @@ std::pair<VkBuffer, std::uint64_t> VulkanDevice::scratchPoolHeader(const ShaderR
     return {found->second->buffer->Handle(), found->second->headerBytes};
 }
 
-namespace {
-
-struct DescriptorLimitClamp {
-    std::uint32_t stageStorageBuffers = 0;
-    std::uint32_t stageResources = 0;
-    std::uint32_t setStorageBuffers = 0;
-};
-
-DescriptorLimitClamp& descriptorLimitClamp() {
-    static DescriptorLimitClamp clamp;
-    return clamp;
-}
-
-void clampDescriptorLimits(Graphics::Context& context) {
-    const auto& clamp = descriptorLimitClamp();
-    const auto apply = [](std::uint32_t value, auto&... limits) {
-        if (value == 0u) return;
-        ((limits = std::min<std::uint32_t>(limits, value)), ...);
-    };
-    auto& indexed = context.descriptorIndexingLimits;
-    apply(clamp.stageStorageBuffers, context.limits.maxPerStageDescriptorStorageBuffers, indexed.maxPerStageDescriptorUpdateAfterBindStorageBuffers);
-    apply(clamp.stageResources, context.limits.maxPerStageResources, indexed.maxPerStageUpdateAfterBindResources);
-    apply(clamp.setStorageBuffers, context.limits.maxDescriptorSetStorageBuffers, indexed.maxDescriptorSetUpdateAfterBindStorageBuffers);
-}
-
-}
-
-void VulkanDevice::ClampDescriptorLimitsForTest(std::uint32_t stageStorageBuffers, std::uint32_t stageResources, std::uint32_t setStorageBuffers) {
-    descriptorLimitClamp() = {stageStorageBuffers, stageResources, setStorageBuffers};
-}
-
 Graphics::Context VulkanDevice::graphicsContext() const {
     static const bool noCache = std::getenv("APS5_NO_CONTEXT_CACHE") != nullptr;
     if (state->contextReady && !noCache) return state->context;
@@ -6290,7 +6259,6 @@ Graphics::Context VulkanDevice::buildContext() const {
     context.functions = state->functionsReady ? &state->deviceFunctions : nullptr;
     context.imageInt64Atomics = state->imageInt64Atomics;
     describeDescriptorIndexing(context);
-    clampDescriptorLimits(context);
     context.geometryShader = state->geometryShader;
     context.multiViewport = state->multiViewport;
     context.largePoints = state->largePoints;
