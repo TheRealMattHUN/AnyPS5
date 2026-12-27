@@ -329,6 +329,7 @@ int Run(const Options& options) {
     const auto started = std::chrono::steady_clock::now();
     AgcDriver::VulkanDevice::PipelineWarmTotals totals;
     bool probing = false;
+    bool stopped = false;
     {
         AgcDriver::VulkanDevice::CompileOnly mode;
         mode.warm = options.dryRun ? AgcDriver::VulkanDevice::CompileOnly::Warm::DryRun : AgcDriver::VulkanDevice::CompileOnly::Warm::Build;
@@ -338,9 +339,9 @@ int Run(const Options& options) {
         probing = device.ProbesPipelineCompiles();
         if (options.probe && !probing) std::fprintf(stdout, "[pipeline-warm] the device lacks pipelineCreationCacheControl; residency is reported as unknown\n");
         if (!watchdog.Stopped()) totals = device.WarmPipelineJournal();
+        stopped = watchdog.Stopped();
     }
     watchdog.Finish();
-    const bool stopped = watchdog.Stopped();
     const bool samplingFailed = watchdog.SamplingFailed();
     const auto lowest = std::min(available, watchdog.LowestBytes());
     AgcDriver::StopProfileOutput_nid_no_patch();
