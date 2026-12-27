@@ -5966,7 +5966,7 @@ bool ShaderResources::reresolveElements(const std::vector<std::size_t>& elements
                 std::array<std::uint32_t, 8> narrowed{};
                 const auto words = firstLayerWords(std::span<const std::uint32_t>(element.words.data(), element.count), element.shape, narrowed, false);
                 const auto resource = DecodeTextureResource(words);
-                candidates.push_back({MakeTextureKey(context.device, words, ViewComponents(resource), element.depthCompare), resource.baseAddress, SurfaceGuestBytes(resource)});
+                candidates.push_back({MakeTextureKey(context.device, words, ViewComponents(resource), element.depthCompare, element.table && TableEntryTakesViewClamp(context, resource)), resource.baseAddress, SurfaceGuestBytes(resource)});
             } catch (const std::runtime_error&) {
             }
         }
@@ -6384,7 +6384,6 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
         };
         const auto skipped = [&](std::size_t index) { return partial && index < textures.size() && !textures[index]->RefreshedPerUse(); };
         BuildLookups lookups;
-        const PrecompareScope precompareScope;
         const auto precompareTable = [&](const ShaderRecompiler::DescriptorBinding& images, const auto& wanted) {
             if (RuntimeSwitches::Set(RuntimeSwitch::NoParallelTableCompare) || RuntimeSwitches::Set(RuntimeSwitch::NoReresolveCompareAhead) || images.count < ParallelTableMinimumEntries) return;
             std::vector<PrecompareCandidate> candidates;
@@ -6396,7 +6395,7 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
                     std::array<std::uint32_t, 8> narrowed{};
                     const auto words = firstLayerWords(raw, images.imageShapes.at(element), narrowed, false);
                     const auto resource = DecodeTextureResource(words);
-                    candidates.push_back({MakeTextureKey(context.device, words, ViewComponents(resource), images.imageDepthCompare.at(element)), resource.baseAddress, SurfaceGuestBytes(resource)});
+                    candidates.push_back({MakeTextureKey(context.device, words, ViewComponents(resource), images.imageDepthCompare.at(element), TableEntryTakesViewClamp(context, resource)), resource.baseAddress, SurfaceGuestBytes(resource)});
                 } catch (const std::runtime_error&) {
                 }
             }
@@ -6471,6 +6470,7 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
         };
         for (const auto& table : tableStages) {
             if (table.elementTextures.empty()) continue;
+            const PrecompareScope precompareScope;
             const auto* images = tableImages(shaders, table.stage);
             if (images == nullptr || images->count != table.elementTextures.size()) return miss("image table of another size at texture", textureIndex);
             std::vector<std::shared_ptr<Texture>> cached;
@@ -9002,7 +9002,7 @@ void ShaderResources::resolveImageTables() {
                     const auto decoded = decodeEntry(element, words);
                     if (!decoded.rejected.empty()) continue;
                     const auto sampled = prepareSampled(element, words, decoded);
-                    candidates.push_back({MakeTextureKey(context.device, sampled.words, sampled.components, sampled.depthCompare), sampled.resource.baseAddress, sampled.guestBytes});
+                    candidates.push_back({MakeTextureKey(context.device, sampled.words, sampled.components, sampled.depthCompare, TableEntryTakesViewClamp(context, sampled.resource)), sampled.resource.baseAddress, sampled.guestBytes});
                 } catch (const std::runtime_error&) {
                 }
             }

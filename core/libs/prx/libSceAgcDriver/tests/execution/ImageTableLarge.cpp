@@ -226,7 +226,48 @@ Step Sample(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileRe
     return {after.precompared - before.precompared, after.precompareUsed - before.precompareUsed, after.lookupsSkipped - before.lookupsSkipped};
 }
 
-void Prove(AgcDriver::VulkanDevice& device, const GuestBlock& block, bool parallel, bool loose, std::uint32_t written) {
+std::array<std::uint64_t, 2> CompareLevels(const AgcDriver::Graphics::Context& context, ShaderRecompiler::RecompileResult result, std::uint32_t minLod) {
+    using AgcDriver::Graphics::ShaderResources;
+    const auto table = std::find_if(result.bindings.begin(), result.bindings.end(), [](const ShaderRecompiler::DescriptorBinding& binding) { return binding.role == ShaderRecompiler::DescriptorRole::ImageTable; });
+    for (std::size_t element = 0; element < Records; ++element) {
+        auto* words = table->guestDescriptor.data() + element * 8u;
+        words[1] = (words[1] & ~(0xfffu << 8u)) | (minLod << 8u);
+        words[3] = (words[3] & ~(0xfu << 16u)) | (1u << 16u);
+        words[5] = (words[5] & ~(0xfu << 4u)) | (1u << 4u);
+    }
+    const AgcDriver::Graphics::CompiledShader shader{ShaderStage::Compute, &result, 0};
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto used = [](const auto& step) {
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        const auto before = AgcDriver::Graphics::ImageTableReuses().precompareUsed;
+        step();
+        return AgcDriver::Graphics::ImageTableReuses().precompareUsed - before;
+    };
+    std::shared_ptr<ShaderResources> resources;
+    const auto build = [&] { resources = std::make_shared<ShaderResources>(context, shader); };
+    used(build);
+    const auto built = used(build);
+    const auto proved = used([&] { Require(resources->Reusable() && resources->Revalidate(shader), "image table large: a table of two-level textures was not proved current"); });
+    return {built, proved};
+}
+
+void CompareClamped(const AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileResult& result) {
+    auto lane = device.graphicsContext();
+    if (!lane.imageViewMinLod && !lane.imageViewMinLodExtension) {
+        std::puts("image table large: the device has no VK_EXT_image_view_min_lod, the clamped entries are skipped");
+        return;
+    }
+    lane.imageViewMinLod = false;
+    lane.imageViewMinLodExtension = true;
+    lane.shaderImageMinLod = true;
+    const auto plain = CompareLevels(lane, result, 0u);
+    const auto clamped = CompareLevels(lane, result, 0x100u);
+    std::printf("image table large: compares used by a build and a proof: %llu and %llu, with a minimum LOD %llu and %llu\n", static_cast<unsigned long long>(plain[0]), static_cast<unsigned long long>(plain[1]), static_cast<unsigned long long>(clamped[0]), static_cast<unsigned long long>(clamped[1]));
+    Require(plain[0] != 0u && plain[1] != 0u, "image table large: a table of two-level textures did not use its compares");
+    Require(clamped == plain, "image table large: entries with a minimum LOD clamp did not use their compares");
+}
+
+void Prove(AgcDriver::VulkanDevice& device, const GuestBlock& block, bool parallel, bool loose, bool clamped, std::uint32_t written) {
     const GuestBlock buffers(false);
     auto* srt = buffers.Table();
     auto* output = srt + 64u;
@@ -264,6 +305,7 @@ void Prove(AgcDriver::VulkanDevice& device, const GuestBlock& block, bool parall
         Require(!resources->Revalidate(shader), "image table large: " + what + " kept a table with a texture the CPU wrote");
     }
     AgcDriver::Graphics::RuntimeSwitches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoReresolveCompareAhead, false);
+    if (clamped) CompareClamped(device, result);
 }
 
 void ProveHinted(AgcDriver::VulkanDevice& device) {
@@ -391,7 +433,7 @@ void Run(AgcDriver::VulkanDevice& device, bool parallel, bool loose, bool skip) 
     AgcDriver::GuestMemory::BumpCollectEpoch();
     Sample(device, changed, 43, block.Texels(43), "a table after two entries were written");
     Sample(device, changed, 47, block.Texels(47), "the other written entry");
-    Prove(device, block, parallel, loose, 51);
+    Prove(device, block, parallel, loose, parallel && loose && skip, 51);
 }
 
 Step SampleOnQueue(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileResult& result, std::uint32_t record, const float* expected, const std::string& what) {
