@@ -760,7 +760,7 @@ void ForEachSpirvInstruction(std::span<const std::uint32_t> words, Visit&& visit
     }
 }
 
-void RequireMissRingStoresExempt(std::span<const std::uint32_t> words) {
+void RequireMissRingStoresExempt(std::span<const std::uint32_t> words, bool guestStores) {
     std::set<std::uint32_t> pointerTypes;
     std::set<std::uint32_t> heapVariables;
     ForEachSpirvInstruction(words, [&](std::uint32_t opcode, std::span<const std::uint32_t> instruction) {
@@ -778,7 +778,7 @@ void RequireMissRingStoresExempt(std::span<const std::uint32_t> words) {
         if (store || atomic) ++stores;
     });
     Require(stores != 0u, "bindless heap: the lowered module writes no miss ring or seen table through the heap header's addresses");
-    Require(!AgcDriver::Graphics::SpirvStoresThroughAddresses(words), "bindless heap: the guest store scan counts the stores the emitter writes through the heap header's addresses");
+    Require(guestStores || !AgcDriver::Graphics::SpirvStoresThroughAddresses(words), "bindless heap: the guest store scan counts the stores the emitter writes through the heap header's addresses");
     std::vector<std::uint32_t> moved(words.begin(), words.end());
     std::uint32_t rebound = 0;
     for (std::size_t cursor = 5; cursor < moved.size(); cursor += moved[cursor] >> 16u) {
@@ -847,7 +847,7 @@ Outcome Execute(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> 
     outcome.bindlessHeap = result.bindlessHeap;
     outcome.bindlessTables = result.bindlessTables;
     if (result.bindlessHeap) {
-        RequireMissRingStoresExempt(result.spirv.Words());
+        RequireMissRingStoresExempt(result.spirv.Words(), result.bdaWrites);
         std::set<std::uint32_t> recordingLookup;
         std::set<std::uint32_t> probeFunctions;
         std::set<std::uint32_t> trueIds;
@@ -2277,6 +2277,32 @@ void RunPointerTests(AgcDriver::VulkanDevice& device) {
     Require(Faulted(over) && over.log.find("is written by its own dispatch") != std::string::npos, "pointer image table: a store over a selected entry did not fault:\n" + over.log);
 }
 
+alignas(256) constexpr auto PointerTableStoreCode = [] {
+    std::array<std::uint32_t, PointerCode.size() + 4u> code{};
+    const auto store = std::copy_n(PointerCode.begin(), PointerCode.size() - 1u, code.begin());
+    constexpr std::array<std::uint32_t, 5> StoreEntry128{0x7e1402ffu, PaletteOffset + 128u * 32u, 0xdc708000u, 0x0000040au, 0xbf810000u};
+    std::copy(StoreEntry128.begin(), StoreEntry128.end(), store);
+    return code;
+}();
+
+void RunBindlessTableStoreTest(AgcDriver::VulkanDevice& device) {
+    struct Registration {
+        void* data;
+        Registration(void* data, std::size_t bytes) : data(data) { GuestAllocations::Mutation().Add(data, bytes, true, true, true); }
+        ~Registration() { GuestAllocations::Mutation().Remove(data); }
+    } registered(Root.data(), Root.size() * sizeof(std::uint32_t));
+    Keys = {};
+    std::string failure;
+    try {
+        const auto outcome = RunPointer(device, PointerTableStoreCode, 1);
+        Require(outcome.bindlessHeap && !outcome.imageTableBinding, "layout-only table: the program storing through an address was not fully bindless");
+        failure = outcome.log;
+    } catch (const std::exception& error) {
+        failure = error.what();
+    }
+    Require(failure.find("image table at 0x") != std::string::npos && failure.find("is written by its own dispatch") != std::string::npos, "layout-only table: a fully bindless dispatch storing into its own table through an address was not refused: " + failure);
+}
+
 void RunLayoutOnlyTests(AgcDriver::VulkanDevice& device) {
     const char* scan = std::getenv("APS5_IMAGE_TABLE_KEY_SCAN");
     Require(BindlessHeap() && scan != nullptr && std::string_view(scan) == "0", "layout-only table: needs APS5_BINDLESS_IMAGES=1 and APS5_IMAGE_TABLE_KEY_SCAN=0");
@@ -2376,6 +2402,7 @@ void RunLayoutOnlyTests(AgcDriver::VulkanDevice& device) {
     Require(layoutOnly == (afterLinearSecond.layoutShared > afterLinear.layoutShared), layoutOnly ? "layout-only table: a second capture of an unchanged linear table did not reuse its layout" : "layout-only table: APS5_NO_BINDLESS_UNREAD_TABLES reused a linear layout snapshot");
     Require(layoutOnly == (afterLinearSecond.wordsRead == afterLinear.wordsRead), layoutOnly ? "layout-only table: the reused linear layout read the column words" : "layout-only table: APS5_NO_BINDLESS_UNREAD_TABLES did not read the reused linear column words");
     Require(!Faulted(linearSecond) && linearSecond.words == linear.words && linearSecond.variantId == linear.variantId && linearSecond.bindlessTables == linear.bindlessTables, "layout-only table: the reused linear table layout read differently:\n" + linearSecond.log);
+    RunBindlessTableStoreTest(device);
     std::puts(layoutOnly ? "layout-only table: bindless pointer and linear columns keep their layout, are reused, invalidate on readability changes and read the same entries" : "layout-only table: the column words are read with APS5_NO_BINDLESS_UNREAD_TABLES");
 }
 
