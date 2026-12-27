@@ -226,7 +226,22 @@ Step Sample(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileRe
     return {after.precompared - before.precompared, after.precompareUsed - before.precompareUsed, after.lookupsSkipped - before.lookupsSkipped};
 }
 
-std::array<std::uint64_t, 2> CompareLevels(const AgcDriver::Graphics::Context& context, ShaderRecompiler::RecompileResult result, std::uint32_t minLod) {
+ShaderRecompiler::RecompileResult CompileForProofs(AgcDriver::VulkanDevice& device, const GuestBlock& block, const GuestBlock& buffers) {
+    auto* srt = buffers.Table();
+    auto* output = srt + 64u;
+    auto* keys = srt + 1024u;
+    std::fill(srt, srt + 64u, 0u);
+    for (std::uint32_t record = 0; record < Records; ++record) keys[record] = record;
+    const auto tableView = Buffer(block.Table(), Records * Stride);
+    const auto keyView = Buffer(keys, Records * static_cast<std::uint32_t>(sizeof(std::uint32_t)));
+    const auto outputView = Buffer(output, static_cast<std::uint32_t>(sizeof(Output)));
+    std::copy(tableView.begin(), tableView.end(), srt);
+    std::copy(keyView.begin(), keyView.end(), srt + 4);
+    std::copy(outputView.begin(), outputView.end(), srt + 8);
+    return Compile(device, block, srt, keys);
+}
+
+std::array<std::uint64_t, 3> CompareLevels(const AgcDriver::Graphics::Context& context, ShaderRecompiler::RecompileResult result, std::uint32_t minLod) {
     using AgcDriver::Graphics::ShaderResources;
     const auto table = std::find_if(result.bindings.begin(), result.bindings.end(), [](const ShaderRecompiler::DescriptorBinding& binding) { return binding.role == ShaderRecompiler::DescriptorRole::ImageTable; });
     for (std::size_t element = 0; element < Records; ++element) {
@@ -247,8 +262,11 @@ std::array<std::uint64_t, 2> CompareLevels(const AgcDriver::Graphics::Context& c
     const auto build = [&] { resources = std::make_shared<ShaderResources>(context, shader); };
     used(build);
     const auto built = used(build);
+    const auto before = AgcDriver::Graphics::ImageTableReuses().lookupsSkipped;
+    const auto reused = std::make_shared<ShaderResources>(context, shader);
+    const auto skipped = AgcDriver::Graphics::ImageTableReuses().lookupsSkipped - before;
     const auto proved = used([&] { Require(resources->Reusable() && resources->Revalidate(shader), "image table large: a table of two-level textures was not proved current"); });
-    return {built, proved};
+    return {built, proved, skipped};
 }
 
 void CompareClamped(const AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileResult& result) {
@@ -262,25 +280,14 @@ void CompareClamped(const AgcDriver::VulkanDevice& device, const ShaderRecompile
     lane.shaderImageMinLod = true;
     const auto plain = CompareLevels(lane, result, 0u);
     const auto clamped = CompareLevels(lane, result, 0x80u);
-    std::printf("image table large: compares used by a build and a proof: %llu and %llu, with a minimum LOD %llu and %llu\n", static_cast<unsigned long long>(plain[0]), static_cast<unsigned long long>(plain[1]), static_cast<unsigned long long>(clamped[0]), static_cast<unsigned long long>(clamped[1]));
-    Require(plain[0] != 0u && plain[1] != 0u, "image table large: a table of two-level textures did not use its compares");
+    std::printf("image table large: compares used by a build and a proof: %llu and %llu, with a minimum LOD %llu and %llu; lookups a reused table skipped: %llu, with a minimum LOD %llu\n", static_cast<unsigned long long>(plain[0]), static_cast<unsigned long long>(plain[1]), static_cast<unsigned long long>(clamped[0]), static_cast<unsigned long long>(clamped[1]), static_cast<unsigned long long>(plain[2]), static_cast<unsigned long long>(clamped[2]));
+    Require(plain[0] != 0u && plain[1] != 0u && plain[2] != 0u, "image table large: a table of two-level textures did not use its compares");
     Require(clamped == plain, "image table large: entries with a minimum LOD clamp did not use their compares");
 }
 
 void Prove(AgcDriver::VulkanDevice& device, const GuestBlock& block, bool parallel, bool loose, bool clamped, std::uint32_t written) {
     const GuestBlock buffers(false);
-    auto* srt = buffers.Table();
-    auto* output = srt + 64u;
-    auto* keys = srt + 1024u;
-    std::fill(srt, srt + 64u, 0u);
-    for (std::uint32_t record = 0; record < Records; ++record) keys[record] = record;
-    const auto tableView = Buffer(block.Table(), Records * Stride);
-    const auto keyView = Buffer(keys, Records * static_cast<std::uint32_t>(sizeof(std::uint32_t)));
-    const auto outputView = Buffer(output, static_cast<std::uint32_t>(sizeof(Output)));
-    std::copy(tableView.begin(), tableView.end(), srt);
-    std::copy(keyView.begin(), keyView.end(), srt + 4);
-    std::copy(outputView.begin(), outputView.end(), srt + 8);
-    const auto result = Compile(device, block, srt, keys);
+    const auto result = CompileForProofs(device, block, buffers);
     const AgcDriver::Graphics::CompiledShader shader{ShaderStage::Compute, &result, 0};
     for (const bool ahead : {true, false}) {
         AgcDriver::Graphics::RuntimeSwitches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoReresolveCompareAhead, !ahead);
@@ -316,18 +323,7 @@ void ProveHinted(AgcDriver::VulkanDevice& device) {
         Fill(block, texture, 0.25f);
         SetRecord(block, texture, texture);
     }
-    auto* srt = buffers.Table();
-    auto* output = srt + 64u;
-    auto* keys = srt + 1024u;
-    std::fill(srt, srt + 64u, 0u);
-    for (std::uint32_t record = 0; record < Records; ++record) keys[record] = record;
-    const auto tableView = Buffer(block.Table(), Records * Stride);
-    const auto keyView = Buffer(keys, Records * static_cast<std::uint32_t>(sizeof(std::uint32_t)));
-    const auto outputView = Buffer(output, static_cast<std::uint32_t>(sizeof(Output)));
-    std::copy(tableView.begin(), tableView.end(), srt);
-    std::copy(keyView.begin(), keyView.end(), srt + 4);
-    std::copy(outputView.begin(), outputView.end(), srt + 8);
-    const auto result = Compile(device, block, srt, keys);
+    const auto result = CompileForProofs(device, block, buffers);
     const AgcDriver::Graphics::CompiledShader shader{ShaderStage::Compute, &result, 0};
     std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
     AgcDriver::GuestMemory::BumpCollectEpoch();
