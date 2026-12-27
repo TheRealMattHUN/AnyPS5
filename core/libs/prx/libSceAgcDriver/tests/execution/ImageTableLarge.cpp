@@ -582,7 +582,8 @@ void RewatchRun(AgcDriver::VulkanDevice& device) {
     AgcDriver::Graphics::RuntimeSwitches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoParallelTableCompare, false);
     AgcDriver::Graphics::RuntimeSwitches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoTableCompareSkip, true);
     constexpr std::uint32_t record = 400;
-    const GuestBlock block(true, 2u * PageBytes / TextureBytes);
+    constexpr std::uint32_t inBlock = 2u * PageBytes / TextureBytes;
+    const GuestBlock block(true, inBlock);
     SetUpTable(device, block);
     RewatchBegin = AddressOf(block.Texels(0));
     RewatchTexels = block.Texels(0) + (PageBytes - TextureBytes / 2u) / sizeof(float);
@@ -603,7 +604,7 @@ void RewatchRun(AgcDriver::VulkanDevice& device) {
     Require(AgcDriver::GuestMemory::Watched(AddressOf(RewatchTexels), TextureBytes), "image table large: rewatch: the texture did not return to the write watch");
     AgcDriver::GuestMemory::BumpCollectEpoch();
     Sample(device, result, record, RewatchTexels, "rewatch: the written texture in the next epoch");
-    Require(quiet.used != 0u && rewatched.used + 1u == quiet.used, "image table large: rewatch: the lookups did not drop exactly the rewatched texture's compare");
+    Require(rewatched.used < quiet.used && rewatched.used == Records - inBlock - 1u, "image table large: rewatch: the lookups did not drop exactly the compares of the textures in the rewatched block");
 }
 
 }
