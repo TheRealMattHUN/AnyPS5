@@ -131,7 +131,20 @@ alignas(256) std::array<std::uint32_t, MaxGroups * 128 * 4> Output{};
 alignas(256) std::array<std::uint32_t, 32> Srt{};
 constexpr std::uint32_t PaletteOffset = 0x40;
 constexpr std::uint32_t PaletteBytes = PaletteOffset + 256u * 32u;
-std::vector<std::uint32_t> Root(0x100000u);
+
+std::span<std::uint32_t> MapRoot() {
+    constexpr std::size_t words = 0x100000u;
+#ifdef _WIN32
+    void* memory = VirtualAlloc(nullptr, words * sizeof(std::uint32_t), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (memory == nullptr) throw std::runtime_error("cannot map the root of the pointer tables");
+#else
+    void* memory = mmap(nullptr, words * sizeof(std::uint32_t), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (memory == MAP_FAILED) throw std::runtime_error("cannot map the root of the pointer tables");
+#endif
+    return {static_cast<std::uint32_t*>(memory), words};
+}
+
+const std::span<std::uint32_t> Root = MapRoot();
 
 alignas(256) constexpr std::array<std::uint32_t, 28> TableCode{
     0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0x8f108202u, 0xf4200444u,
