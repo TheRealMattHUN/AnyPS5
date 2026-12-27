@@ -2357,7 +2357,7 @@ void watchPrivateMapping(std::uintptr_t address, std::size_t bytes, std::uint64_
     ++tracker.generation;
     tracker.noteCpuStore(address, address + bytes, tracker.generation);
     for (auto block = tracker.blockOf(address); block <= tracker.blockOf(address + bytes - 1); ++block) {
-        if (const auto& leaf = tracker.leaves[block / WriteTracker::LeafBlocks]; leaf != nullptr) leaf->hintBlocks[block % WriteTracker::LeafBlocks] = 0;
+        tracker.clearHint(block);
         if (const auto found = tracker.driverPieces.find(block); found != tracker.driverPieces.end()) found->second.dropped = std::max<std::uint64_t>(found->second.dropped, tracker.generation);
         tracker.stamp(block, tracker.generation, StampKind::Cpu);
     }
@@ -3500,15 +3500,7 @@ void Rewatch(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
         GuestArena::GuestArenaCompareWhenShared_nid_no_patch(static_cast<std::uintptr_t>(begin), bytes);
         if (!walkWrites(tracker, begin, end, StampKind::Cpu) || !tracker.coverage.Restore(begin, bytes)) continue;
         clearExplicitUnwatchPages(begin, bytes);
-        ++tracker.generation;
-        tracker.noteCpuStore(begin, end, tracker.generation);
-        tracker.notePages(tracker.rewatchPages, begin, end, tracker.generation);
-        for (auto block = tracker.blockOf(begin); block <= tracker.blockOf(end - 1); ++block) {
-            if (const auto found = tracker.driverPieces.find(block); found != tracker.driverPieces.end()) found->second.dropped = std::max<std::uint64_t>(found->second.dropped, tracker.generation);
-            tracker.stamp(block, tracker.generation, StampKind::Cpu);
-            tracker.rewatchStamps[block] = tracker.stampOf(block);
-            tracker.anyRewatchStamp.store(true, std::memory_order_release);
-        }
+        StampRewatchedPages(tracker, begin, end);
         restored = true;
     }
     if (restored) bumpUnwatchSerial(ranges);
