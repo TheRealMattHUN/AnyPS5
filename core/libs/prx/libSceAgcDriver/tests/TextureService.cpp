@@ -3058,6 +3058,27 @@ void driverTests(const Device& device) {
         std::cout << "driver resolver: " << compared << " primed entries match the old resolver (same cached texture, same runtime mode), " << counts.imageSlots << " heap slots, unmapped T# refused, null records are null-slot entries\n";
     }
     {
+        static std::array<std::uint32_t, 8> record{};
+        const auto before = GuestDescriptor(block.Surface(0u), GuestBlock::SurfaceSide);
+        const auto after = GuestDescriptor(block.Surface(1u), GuestBlock::SurfaceSide);
+        record = before;
+        TextureService::Options options;
+        options.worker = false;
+        TextureService service(table, std::make_shared<AgcDriver::Graphics::DriverBindlessResolver>(context), std::make_shared<AgcDriver::Graphics::GuestBindlessMemory>(), options);
+        auto serving = context;
+        serving.textureService = &service;
+        const auto address = reinterpret_cast<std::uint64_t>(record.data());
+        const std::array<BindlessTableRegistration, 1> tables{BindlessTableRegistration{address, 1u, 32u, {BindlessUse{Interface, 0u, {}}}}};
+        AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+        Require(service.Find(Abi::MakeKey(before, Interface, 0u)).has_value(), "the record was not served before its write");
+        recorder.OnComplete([after] { record = after; });
+        recorder.NotePendingWrite(address, sizeof(record));
+        AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+        const bool served = service.Find(Abi::MakeKey(after, Interface, 0u)).has_value();
+        recorder.Sync();
+        Require(served, "a registered table was served again without waiting for the GPU write recorded over it");
+    }
+    {
         constexpr std::uint32_t Format32Float = 22u;
         const auto floatDescriptor = GuestDescriptor(block.Surface(0u), GuestBlock::SurfaceSide, Format32Float);
         std::vector<std::uint32_t> samplerRecords(floatDescriptor.begin(), floatDescriptor.end());

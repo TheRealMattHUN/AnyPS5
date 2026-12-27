@@ -1129,6 +1129,13 @@ bool ShaderMemory::pending(void* context, std::uint64_t address, std::uint64_t b
     return policy == PendingWrite::Sync || policy == PendingWrite::VerifyRaw || policy == PendingWrite::VerifyKnownValue;
 }
 
+bool ShaderMemory::unlanded(void* context, std::uint64_t address, std::uint64_t bytes) {
+    const auto& self = *static_cast<const ShaderMemory*>(context);
+    if (self.pendingSpan == nullptr || bytes == 0) return false;
+    const auto policy = self.pendingSpan(address, static_cast<std::size_t>(bytes), {});
+    return policy != PendingWrite::None && policy != PendingWrite::Raw;
+}
+
 ShaderRecompiler::SrtWriteStamp ShaderMemory::stampWrites(void* context, std::uint64_t address, std::uint64_t bytes) {
     const auto& self = *static_cast<const ShaderMemory*>(context);
     if (bytes == 0 || address > std::numeric_limits<std::uint64_t>::max() - bytes || self.overlapsInitial(address, address + bytes)) return {};
@@ -1353,6 +1360,7 @@ std::shared_ptr<const ShaderRecompiler::ResourceCapture> ShaderMemory::capture(c
     runtime.readSpecializationMemory = &read;
     runtime.accessible = &accessible;
     runtime.pendingWrite = &pending;
+    runtime.unlandedWrite = &unlanded;
     runtime.readWords = &readWords;
     runtime.stampWrites = &stampWrites;
     runtime.unchangedSince = &unchangedSince;

@@ -8459,6 +8459,30 @@ void verifyPointerImageTable() {
             const auto& pendingColumn = pendingCapture->snapshot.tables.tables.at(0);
             require(pendingColumn.words.at(pendingColumn.codes.at(2)).dwords[0] == root[(Palette + 2u * 32u) / 4u], "pointer image table: the bounded bindless table with a pending descriptor write read stale words");
         }
+        for (const std::uint64_t writerBytes : {std::uint64_t{4096u}, std::uint64_t{Entries * 32u}}) {
+            static std::uint64_t writerFirst = 0;
+            static std::uint64_t writerEnd = 0;
+            static bool landed = false;
+            writerFirst = base + Palette;
+            writerEnd = writerFirst + writerBytes;
+            landed = false;
+            struct FlushReset {
+                ~FlushReset() { AgcDriver::GuestMemory::SetFlushHook(nullptr); }
+            } flushReset;
+            AgcDriver::GuestMemory::SetFlushHook([](std::uint64_t at, std::size_t bytes) {
+                if (at < writerEnd && writerFirst < at + bytes) landed = true;
+            });
+            const auto knownWrite = +[](std::uint64_t at, std::size_t bytes, std::span<std::byte> known) -> AgcDriver::ShaderMemory::PendingWrite {
+                using Pending = AgcDriver::ShaderMemory::PendingWrite;
+                if (landed || at >= writerEnd || at + bytes <= writerFirst) return Pending::None;
+                if (at < writerFirst || at + bytes > writerEnd) return Pending::Sync;
+                if (known.size() == bytes) std::memcpy(known.data(), reinterpret_cast<const void*>(at), bytes);
+                return Pending::KnownValue;
+            };
+            AgcDriver::ShaderMemory memory({}, knownWrite);
+            const auto knownCapture = memory.Capture(boundedBindless);
+            require(landed && !knownCapture->snapshot.tables.layoutOnly, "pointer image table: a bounded bindless table took the known value of a pending descriptor write instead of waiting for it to reach guest memory");
+        }
         {
             auto wrappedCode = maskedCode;
             wrappedCode.erase(wrappedCode.begin() + 10, wrappedCode.begin() + 13);
@@ -8507,7 +8531,7 @@ void verifyPointerImageTable() {
             require(lowColumn.address && lowColumn.stride == 32u && lowColumn.addend == 0u && lowColumn.offset == 0xfffe0000u && lowColumn.maxKey == 0xffu, "pointer image table: underflowing base: the column is wrong");
             RequestMemoryView view(lowRegions);
             auto lowRuntime = view.MakeRuntime(userData, lowRequest.shader.codeAddress);
-            lowRuntime.pendingWrite = +[](void*, std::uint64_t at, std::uint64_t bytes) { return at < LowAddress + 32u && LowAddress < at + bytes; };
+            lowRuntime.unlandedWrite = +[](void*, std::uint64_t at, std::uint64_t bytes) { return at < LowAddress + 32u && LowAddress < at + bytes; };
             const auto lowCapture = CaptureResources(lowRequest, lowRuntime);
             root[12] = static_cast<std::uint32_t>(pointer);
             root[13] = static_cast<std::uint32_t>(pointer >> 32u);
