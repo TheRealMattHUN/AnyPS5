@@ -12,6 +12,7 @@
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "SceTypes.hpp"
+#include "RdnaDecoder/include/RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -489,6 +490,46 @@ void testParkedResumesRefuseUnsavedState() {
     gate.store(1, std::memory_order_release);
     AgcDriverWaitIdle_nid_postfix();
     check(afterSuspend == "the snapshot would resume it", "capturing after a completed suspend reset the next graphics submission: " + afterSuspend);
+}
+
+void testParkedResumesRefuseLoweredPackets() {
+    using namespace AgcDriver::DriverDetail;
+    auto& driver = Driver::Get();
+    auto* const block = allocate();
+    auto* const label = reinterpret_cast<std::uint32_t*>(block + BlockBytes / 2);
+    const auto address = reinterpret_cast<std::uintptr_t>(label);
+    const std::array<std::uint32_t, 7> wait{0xc0053c00u, 0x13u, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u), 1u, 0xffffffffu, 0u};
+    constexpr std::array<std::uint32_t, 5> SurfaceSync{0xc0034300u, 0u, 0u, 0u, 0xau};
+    constexpr std::size_t Syncs = 4;
+    constexpr std::size_t LoweredSyncWords = 7;
+    std::vector<std::uint32_t> words;
+    for (std::size_t sync = 0; sync < Syncs; ++sync) words.insert(words.end(), SurfaceSync.begin(), SurfaceSync.end());
+    words.insert(words.end(), wait.begin(), wait.end());
+    std::memcpy(block + Syncs * LoweredSyncWords * sizeof(std::uint32_t), wait.data(), sizeof(wait));
+    AgcDriverSuspendPoint_nid_postfix();
+    AgcDriverWaitIdle_nid_postfix();
+    ShaderRecompiler::SetGcnGuestShaders(true);
+    std::string reason = "the driver did not settle";
+    std::vector<ParkedSubmission> parked;
+    std::vector<std::uint64_t> finished;
+    bool resumable = false;
+    {
+        const struct Restore {
+            std::uint32_t* label;
+            ~Restore() {
+                std::atomic_ref<std::uint32_t>(*label).store(1, std::memory_order_release);
+                AgcDriverWaitIdle_nid_postfix();
+                ShaderRecompiler::SetGcnGuestShaders(false);
+            }
+        } restore{label};
+        submitWords(words, block);
+        if (driver.WaitSettledFor(std::chrono::seconds(2))) {
+            resumable = driver.ParkedSubmissions(parked, finished, reason);
+            driver.ReleaseSettled();
+        }
+    }
+    check(!resumable, "a capture would resume a wait behind lowered packets at " + std::to_string(parked.empty() ? 0 : parked.front().address - reinterpret_cast<std::uintptr_t>(block)) + " bytes into a submission of " + std::to_string(words.size() * sizeof(std::uint32_t)) + " bytes");
+    check(reason.find("whose PS4 packets the driver rewrote as it copied them") != std::string::npos, "capturing a wait behind lowered packets: " + reason);
 }
 
 void testQueuedCommandsReadAgain() {
@@ -1085,6 +1126,7 @@ int main(int argc, char** argv) {
         testFlipsCountPerThread();
         testSettledHoldsAdmissions();
         testParkedResumesRefuseUnsavedState();
+        testParkedResumesRefuseLoweredPackets();
         testQueuedCommandsReadAgain();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAILED: %s\n", error.what());

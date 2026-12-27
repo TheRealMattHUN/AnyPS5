@@ -243,6 +243,7 @@ private:
     static constexpr std::uint64_t ParkOnUnregisteredOutput = 10;
     static constexpr std::uint64_t ParkWithUnreadCommands = 11;
     static constexpr std::uint64_t ParkWithCommandsReadAgain = 12;
+    static constexpr std::uint64_t ParkWithLoweredPackets = 13;
     static ParkPoint& parkPoint();
     static ParkResume resumeAt(const Submission& submission, std::optional<std::size_t> parked);
     static ParkResume resumeAtRewind(const Submission& stalled);

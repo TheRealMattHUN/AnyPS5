@@ -818,6 +818,7 @@ Driver::ParkResume Driver::resumeAt(const Submission& submission, std::optional<
     if (submission.rootUnread) return refuse(ParkWithUnreadCommands);
     if (submission.suspend || submission.source == nullptr) return refuse(ParkWithoutGuestCommands);
     if (submission.directWords != std::numeric_limits<std::size_t>::max()) return refuse(ParkInsideIndirect);
+    if (submission.loweredPackets != 0) return refuse(ParkWithLoweredPackets);
     if (submission.registerLists.size() != 0) return refuse(ParkWithRegisterLists);
     if (submission.heldAtSubmit.lower_bound(cursor) != submission.heldAtSubmit.end()) return refuse(ParkWithAcceptedWait);
     if (parked && (!KeepsQueueState(std::span(submission.commands).first(cursor)) || !RewindPrefixesKeepQueueState(submission.rewindParent))) return refuse(ParkAfterQueueState);
@@ -864,6 +865,7 @@ const char* Driver::describeParkRefusal(std::uint64_t reason) {
     if (reason == ParkOnUnregisteredOutput) return "ahead of a flip or rendering wait for a video output that was unregistered after the submission was accepted, which a replayed submit would refuse";
     if (reason == ParkWithUnreadCommands) return "with commands the driver could not read when it was submitted and reads once its queue reaches them";
     if (reason == ParkWithCommandsReadAgain) return "with commands that GPU or driver work may have written since the driver read them, or that only one of the driver and a replay reads again when the queue reaches them";
+    if (reason == ParkWithLoweredPackets) return "in a submission whose PS4 packets the driver rewrote as it copied them, so its commands do not line up with guest memory";
     return "at a wait landed before a guest read";
 }
 
