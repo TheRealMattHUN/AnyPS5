@@ -3119,6 +3119,7 @@ std::uint64_t snapshotHash(const RecompileRequest& request, const ResourceSnapsh
         mix(table.codes.Hash());
         mix(table.words.Hash());
         mix(table.readRanges.Hash());
+        mix(table.addresses.Hash());
     };
     mix(tables.tables.size());
     for (const auto& table : tables.tables) mixTable(table);
