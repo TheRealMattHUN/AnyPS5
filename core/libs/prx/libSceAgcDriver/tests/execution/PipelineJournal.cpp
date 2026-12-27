@@ -1301,6 +1301,21 @@ int CompileOnlyReplayTests() {
         driverHasCache = DriverCacheBytes(*device) >= sizeof(VkPipelineCacheHeaderVersionOne);
     }
     Require(Use::TryAcquire(directory, Use::Mode::Exclusive) != nullptr, "the closed device still holds the cache-use lock");
+    {
+        const auto lockPath = directory / "pipelines.journal.users";
+        std::filesystem::remove(lockPath);
+        Require(std::filesystem::create_directory(lockPath), "could not set up a cache lock open failure over a recorded journal");
+        const auto recorded = ReadFileBytes(journalPath);
+        const auto before = Snapshot();
+        {
+            const auto device = OpenVulkanTestDevice();
+            Require(device != nullptr, "a cache lock open failure prevented device creation over a recorded journal");
+            device->WaitForPipelineJournalReplay();
+        }
+        Require(Snapshot().journal.replayedCompute == before.journal.replayedCompute + 1, "a device without a writable cache claim did not replay the recorded journal");
+        Require(ReadFileBytes(journalPath) == recorded, "a device without a writable cache claim changed the recorded journal");
+        std::filesystem::remove(lockPath);
+    }
     for (const auto& [name, bytes] : PipelineBlobs(directory)) std::filesystem::remove(directory / name);
     if (!driverHasCache) std::puts("the driver returns no pipeline cache with a whole header: the compile-only device's file is not checked");
     const auto journalBytes = ReadFileBytes(journalPath);

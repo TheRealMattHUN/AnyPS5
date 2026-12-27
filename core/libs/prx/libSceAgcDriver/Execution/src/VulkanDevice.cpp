@@ -1913,17 +1913,22 @@ VulkanDevice::VulkanDevice(CompileOnly options) : VulkanDevice(nullptr, true, op
 VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, CompileOnly options) : state(std::make_unique<State>()), serial([] { static std::atomic<std::uint64_t> serials{0}; return serials.fetch_add(1, std::memory_order_relaxed) + 1; }()) {
     state->compileOnly = compileOnly;
     state->warm = options.warm;
+    bool replayJournal = !compileOnly;
     if (!compileOnly && ShaderRecompiler::ShaderDiskCache::Enabled()) {
         using Use = Graphics::PipelineJournalUse;
         state->persistPipelines = false;
+        replayJournal = false;
         try {
             const auto directory = Graphics::PipelineJournalDirectory();
+            replayJournal = true;
             std::filesystem::create_directories(directory);
             auto failure = Use::Failure::Io;
             state->pipelineCacheUse = Use::TryAcquire(directory, Use::Mode::Shared, &failure);
             if (state->pipelineCacheUse == nullptr && failure == Use::Failure::Contended) throw std::runtime_error("could not claim the shared pipeline cache at " + directory.string());
             state->persistPipelines = state->pipelineCacheUse != nullptr;
-        } catch (const std::filesystem::filesystem_error&) {
+            if (!state->persistPipelines) std::fprintf(stderr, "[pipeline-cache] cannot open the cache-use lock in %s; this run reads the pipeline cache and journal but saves neither\n", directory.string().c_str());
+        } catch (const std::filesystem::filesystem_error& error) {
+            std::fprintf(stderr, "[pipeline-cache] this run saves no pipelines: %s\n", error.what());
         }
     }
     const bool hostReport = !compileOnly && ParseHostReportSetting(std::getenv("ANYPS5_HOST_REPORT"));
@@ -3416,7 +3421,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
         std::memset(words.data(), 0, words.size());
     }
     static const bool headlessPipelineCache = std::getenv("APS5_HEADLESS_PIPELINE_CACHE") != nullptr;
-    state->pipelineCache = std::make_unique<Graphics::PipelineCache>(graphicsContext(), state->properties, state->persistPipelines && (window != nullptr || compileOnly || headlessPipelineCache), !state->persistPipelines);
+    state->pipelineCache = std::make_unique<Graphics::PipelineCache>(graphicsContext(), state->properties, window != nullptr || compileOnly || headlessPipelineCache, !state->persistPipelines);
     static std::once_flag bootFeatures;
     std::call_once(bootFeatures, [] {
         try {
@@ -3651,7 +3656,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
         const auto room = options.deviceRoomSource ? options.deviceRoomSource() : Graphics::TextureService::DeviceRoom{};
         std::fprintf(stderr, "[bindless] texture service: %s, budget %llu MiB%s, device memory %llu of %llu MiB free, idle after %llu submits, commit chunk %u\n", options.lazy ? "lazy (entries resolved from misses only)" : "exact (tables primed before use)", static_cast<unsigned long long>(budget >> 20u), liveBudget ? " (half the sampled texture budget, read at each present: the limit while free device memory is low and without a memory budget report, and the floor of the drop after a failed allocation)" : " (APS5_BINDLESS_BUDGET_MIB)", static_cast<unsigned long long>(room.free >> 20u), static_cast<unsigned long long>(room.budget >> 20u), static_cast<unsigned long long>(options.idleSubmits), options.commitChunk);
     }
-    state->journalReplayPending.store(!compileOnly && state->persistPipelines, std::memory_order_release);
+    state->journalReplayPending.store(replayJournal, std::memory_order_release);
     if (window != nullptr) startJournalReplay();
 }
 
