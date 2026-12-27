@@ -9042,6 +9042,21 @@ void verifyPointerChainImageTable() {
     const auto aliasedBindless = CompileTable(aliasedBindlessRequest);
     const auto& aliasedBindlessSnapshot = aliasedBindless.capture->snapshot.tables.tables.at(0);
     require(aliasedBindless.capture->snapshot.tables.layoutOnly == layoutOnlyEnabled && aliasedBindlessSnapshot.layoutOnly == layoutOnlyEnabled && aliasedBindlessSnapshot.addresses == aliasedSnapshot.addresses, "pointer chain image table: the bindless layout-only column lost the address of an aliased pointer record");
+    {
+        const auto adjacent = address(descriptors[0].data() + 8u);
+        std::copy(descriptor0.begin(), descriptor0.end(), descriptors[1].begin());
+        store(links[1].data() + 4u, adjacent);
+        const auto registers = [&](const TableCompiled& table, std::array<std::pair<std::uint64_t, std::uint32_t>, 2> expected) {
+            return std::ranges::equal(table.result->bindlessTables, expected, [](const auto& registration, const auto& run) { return registration.base == run.first && registration.records == run.second; });
+        };
+        const auto repeatsFirst = CompileTable(bindlessRequest);
+        store(records.data() + 2u * 4u + 2u, address(links[1].data()));
+        const auto repeatsSecond = CompileTable(bindlessRequest);
+        require(registers(repeatsFirst, {{{adjacent, 1u}, {adjacent, 2u}}}), "pointer chain image table: a record that repeats the first descriptor registered the wrong bindless tables");
+        require(registers(repeatsSecond, {{{adjacent, 2u}, {adjacent + 32u, 1u}}}), "pointer chain image table: a capture with other descriptor addresses returned the bindless tables of an earlier one");
+        store(links[1].data() + 4u, address(descriptors[1].data()));
+        std::fill_n(descriptors[1].begin(), 8u, 0u);
+    }
     store(records.data() + 2u * 4u + 2u, address(links[2].data()));
     if (layoutOnlyEnabled) {
         static std::uint64_t pendingFirst = 0;
