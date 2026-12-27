@@ -9034,6 +9034,22 @@ void verifyPointerChainImageTable() {
         const auto& pendingSnapshot = pendingCapture->snapshot.tables.tables.at(0);
         require(pendingCapture->snapshot.tables.layoutOnly && pendingSnapshot.layoutOnly && pendingSnapshot.addresses == bindlessSnapshot.addresses, "pointer chain image table: an indirect layout-only column with a pending descriptor write changed its layout");
         require(TableCovered(pendingRegions, descriptors[0].data() + 8u, 32u), "pointer chain image table: an indirect layout-only column did not wait for a pending descriptor write");
+        const auto partlyKnown = +[](std::uint64_t at, std::size_t bytes, std::span<std::byte> known) -> AgcDriver::ShaderMemory::PendingWrite {
+            using Pending = AgcDriver::ShaderMemory::PendingWrite;
+            if (at == pendingFirst && bytes == sizeof(std::uint32_t)) {
+                std::fill(known.begin(), known.end(), std::byte{0xa5});
+                return Pending::KnownValue;
+            }
+            return at < pendingFirst + pendingBytes && pendingFirst < at + bytes ? Pending::Sync : Pending::None;
+        };
+        AgcDriver::ShaderMemory partlyKnownMemory({}, partlyKnown);
+        const auto partlyKnownCapture = partlyKnownMemory.Capture(bindlessRequest);
+        const auto partlyKnownRegions = partlyKnownMemory.Regions();
+        const auto region = std::find_if(partlyKnownRegions.begin(), partlyKnownRegions.end(), [](const MemoryRegion& candidate) { return pendingFirst >= candidate.guestAddress && pendingFirst < candidate.guestAddress + candidate.bytes.size(); });
+        require(partlyKnownCapture->snapshot.tables.layoutOnly && region != partlyKnownRegions.end(), "pointer chain image table: an indirect layout-only column skipped a partly known pending descriptor");
+        std::uint32_t firstWord = 0;
+        std::memcpy(&firstWord, region->bytes.data() + (pendingFirst - region->guestAddress), sizeof(firstWord));
+        require(firstWord == descriptors[0][8], "pointer chain image table: an indirect layout-only column took the known value of a pending descriptor dword instead of waiting for its write");
     }
 
     auto phiCode = code;

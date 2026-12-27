@@ -1432,6 +1432,7 @@ private:
 
     void WaitColumnWrite(std::uint64_t address, std::uint64_t bytes) const {
         if (runtime.pendingWrite == nullptr || bytes == 0u || !runtime.pendingWrite(runtime.userContext, address, bytes)) return;
+        const SrtForceSyncScope forceSync(runtime, true);
         if (runtime.readWords != nullptr) {
             std::array<std::uint32_t, 8> words{};
             for (std::uint64_t offset = 0; offset < bytes; offset += words.size() * sizeof(std::uint32_t)) {
