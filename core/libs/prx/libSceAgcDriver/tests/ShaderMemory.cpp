@@ -8483,6 +8483,38 @@ void verifyPointerImageTable() {
             const auto pendingAfter = ResourceMaterializer::TableReuse();
             require(!pendingCapture->snapshot.tables.layoutOnly && pendingAfter.wordsRead > pendingBefore.wordsRead, "pointer image table: a wrapped bindless column with a pending descriptor write kept only its layout");
         }
+        {
+            constexpr std::uint32_t LowRecord = 192u;
+            constexpr std::uint32_t LowPointer = 0x1f000u;
+            constexpr std::uint64_t LowAddress = LowPointer + LowRecord * 32u - 0x20000u;
+            auto lowCode = pointerCode;
+            const auto load = std::find(lowCode.begin(), lowCode.end(), 0xf40c090au);
+            require(load != lowCode.end() && load + 1 != lowCode.end(), "pointer image table: underflowing base: the descriptor load is missing");
+            load[1] = 0x241e0000u;
+            root[12] = LowPointer;
+            root[13] = 0u;
+            const auto lowImage = TableT(textures[1].bytes.data(), TableFormat32UInt, TableType2D);
+            const std::array<MemoryRegion, 3> lowRegions{{
+                {base, std::as_bytes(std::span(root, Palette / 4u))},
+                {reinterpret_cast<std::uintptr_t>(keys.data()), std::as_bytes(std::span(keys))},
+                {LowAddress, std::as_bytes(std::span(lowImage))},
+            }};
+            auto lowRequest = request(lowCode, 0x38000u);
+            lowRequest.context.memory = lowRegions;
+            lowRequest.target.bindlessImages = true;
+            const auto lowPlan = GetResourcePlan(lowRequest);
+            const auto& lowColumn = *lowPlan->descriptorSources.at(lowPlan->info.images.at(0).source).tableColumn;
+            require(lowColumn.address && lowColumn.stride == 32u && lowColumn.addend == 0u && lowColumn.offset == 0xfffe0000u && lowColumn.maxKey == 0xffu, "pointer image table: underflowing base: the column is wrong");
+            RequestMemoryView view(lowRegions);
+            auto lowRuntime = view.MakeRuntime(userData, lowRequest.shader.codeAddress);
+            lowRuntime.pendingWrite = +[](void*, std::uint64_t at, std::uint64_t bytes) { return at < LowAddress + 32u && LowAddress < at + bytes; };
+            const auto lowCapture = CaptureResources(lowRequest, lowRuntime);
+            root[12] = static_cast<std::uint32_t>(pointer);
+            root[13] = static_cast<std::uint32_t>(pointer >> 32u);
+            const auto& lowSnapshot = lowCapture->snapshot.tables.tables.at(0);
+            require(!lowCapture->snapshot.tables.layoutOnly, "pointer image table: a bindless column whose first record underflows kept only its layout under a pending descriptor write");
+            require(lowSnapshot.codes[0] == Abi::PoisonCode(static_cast<std::uint32_t>(Abi::PoisonReason::Unmapped)) && lowSnapshot.words.at(lowSnapshot.codes.at(LowRecord)).dwords == lowImage, "pointer image table: a bindless column whose first record underflows did not read its valid record");
+        }
     }
 
     auto narrowCode = maskedCode;

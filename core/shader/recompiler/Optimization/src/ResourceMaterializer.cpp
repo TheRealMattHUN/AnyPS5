@@ -1384,16 +1384,20 @@ private:
 
     bool ColumnWritePending(const TableColumn& column, const ColumnRecords& records) const {
         if (runtime.pendingWrite == nullptr || records.keys == 0u || column.dwordCount == 0u) return false;
-        if (static_cast<std::uint64_t>(column.addend) + static_cast<std::uint64_t>(records.keys - 1u) * column.stride > 0xffffffffull) return true;
-        const std::uint64_t span = static_cast<std::uint64_t>(records.keys - 1u) * column.stride + (column.dwordCount - 1u) * 4u + 4u;
+        const auto lastOffset = static_cast<std::uint64_t>(column.addend) + static_cast<std::uint64_t>(records.keys - 1u) * column.stride;
+        const std::uint32_t descriptorBytes = column.dwordCount * 4u;
+        const std::uint32_t lastImmediate = column.offset + descriptorBytes - 4u;
+        if (lastOffset > 0xffffffffull) return true;
         if (column.address) {
             const auto first = ImageTableAbi::ScalarAddressDword(records.base, column.addend, column.offset);
-            if (!first.has_value() || *first > std::numeric_limits<std::uint64_t>::max() - span) return false;
-            return runtime.pendingWrite(runtime.userContext, *first, span);
+            const auto last = ImageTableAbi::ScalarAddressDword(records.base, static_cast<std::uint32_t>(lastOffset), lastImmediate);
+            if (!first.has_value() || !last.has_value() || *last < *first || *last - *first < descriptorBytes - 4u || *last > std::numeric_limits<std::uint64_t>::max() - 4u) return true;
+            return runtime.pendingWrite(runtime.userContext, *first, *last - *first + 4u);
         }
+        if (lastImmediate < column.offset) return true;
         const auto first = ImageTableAbi::ScalarBufferDword(column.addend, column.offset, records.size);
-        if (!first.has_value() || *first >= records.size) return false;
-        return runtime.pendingWrite(runtime.userContext, records.base + *first, std::min<std::uint64_t>(span, records.size - *first));
+        if (!first.has_value()) return false;
+        return runtime.pendingWrite(runtime.userContext, records.base + *first, std::min(lastOffset + lastImmediate + 4u, records.size) - *first);
     }
 
     void ReadColumn(const TableColumn& column, ColumnRecords& records, std::uint32_t limit, bool layoutOnly) {
