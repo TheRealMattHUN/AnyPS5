@@ -10989,8 +10989,8 @@ public:
         GuestArena::GuestArenaReset_nid_postfix(base, bytes);
         GuestArena::GuestArenaRelease_nid_postfix(base, bytes);
 #else
-        munmap(base, bytes);
         GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(base, bytes);
+        munmap(base, bytes);
 #endif
     }
 
@@ -11175,6 +11175,27 @@ void comparedTableReclaimTests() {
         Require(reclaimed == Count && last.reused == 1u && last.precompared == 0u, "a table whose textures all returned to the write watch still compared them");
     }
     Require(mock.live == 0, "the reclaimed table leaked Vulkan objects");
+    TableMemory refused(RewatchesPerPresent * TableMemory::Granule);
+    TableMemory eligible(RewatchesPerPresent * TableMemory::Granule);
+    AgcDriver::GuestMemory::Unwatch(refused.Address(), RewatchesPerPresent * TableMemory::Granule);
+    eligible.LeaveWatch();
+    {
+        const auto refusedAddresses = tableAddresses(refused, RewatchesPerPresent, TableMemory::Granule);
+        const auto eligibleAddresses = tableAddresses(eligible, RewatchesPerPresent, TableMemory::Granule);
+        const auto watched = [](const std::vector<std::uint64_t>& addresses) {
+            return static_cast<std::size_t>(std::ranges::count_if(addresses, [](auto address) { return AgcDriver::GuestMemory::Watched(address, ComparedTable::TexelBytes); }));
+        };
+        auto addresses = refusedAddresses;
+        addresses.insert(addresses.end(), eligibleAddresses.begin(), eligibleAddresses.end());
+        ComparedTable table(std::move(addresses));
+        for (int frame = 0; frame < 2; ++frame) {
+            AgcDriver::Graphics::Recorder::CountPresent();
+            for (int use = 0; use < 4; ++use) static_cast<void>(table.UseInNextEpoch());
+        }
+        Require(watched(refusedAddresses) == 0u, "explicitly unwatched textures returned to the write watch");
+        Require(watched(eligibleAddresses) == RewatchesPerPresent, "textures that cannot return to the write watch kept the ones after them from returning");
+    }
+    Require(mock.live == 0, "the partly refused table leaked Vulkan objects");
     std::puts("compared table reclaim tests passed");
 }
 #endif
