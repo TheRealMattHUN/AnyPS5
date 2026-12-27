@@ -5956,7 +5956,7 @@ bool ShaderResources::reresolveElements(const std::vector<std::size_t>& elements
     lookupLog().clear();
     BuildLookups lookups;
     const PrecompareScope precompareScope;
-    if (!RuntimeSwitches::Set(RuntimeSwitch::NoParallelTableCompare) && !RuntimeSwitches::Set(RuntimeSwitch::NoReresolveCompareAhead)) {
+    if (elements.size() >= ReresolveMinimumEntries && !RuntimeSwitches::Set(RuntimeSwitch::NoParallelTableCompare) && !RuntimeSwitches::Set(RuntimeSwitch::NoReresolveCompareAhead)) {
         std::vector<PrecompareCandidate> candidates;
         candidates.reserve(elements.size());
         for (const auto i : elements) {
