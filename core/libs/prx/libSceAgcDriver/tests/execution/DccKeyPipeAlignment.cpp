@@ -508,6 +508,24 @@ std::size_t Samples(AgcDriver::VulkanDevice& device, GuestBlock& block, bool pip
     return 1;
 }
 
+void LoggedKeys(AgcDriver::VulkanDevice& device, GuestBlock& block, const char* memory) {
+    using AgcDriver::Graphics::StorageTexture;
+    const std::string what = std::string("a dispatch storing into a DCC texture in ") + memory + " memory with pipe-aligned keys";
+    const auto keys = AddressOf(block.Keys());
+    PrepareMemory(block, {true, &Clear0000});
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto before = StorageTexture::PendingSerial();
+    Store(device, TextureDescriptor(block, true));
+    device.WaitIdle();
+    StorageTexture::FlushPending(AddressOf(block.Texels()), SurfaceBytes, nullptr, "test read-back");
+    device.WaitIdle();
+    std::vector<std::byte> last(1);
+    AgcDriver::GuestMemory::Read(keys + AlignedKeys - 1u, last, 1);
+    Require(last[0] == std::byte{0xff}, what + " did not store its last key");
+    Require(!StorageTexture::PendingUnchangedOver(before, keys + UnalignedKeys, AlignedKeys - UnalignedKeys), what + " stored keys past one per 256 surface bytes that the pending range log does not have");
+    Require(StorageTexture::PendingUnchangedOver(before, keys + AlignedKeys, AlignedKeys), what + " logged a change of the bytes after its keys");
+}
+
 }
 
 int main() {
@@ -517,7 +535,7 @@ int main() {
         constexpr std::array<Step, 4> alignedFirst{{{true, &Clear0000}, {false, &Clear0001}, {true, &Clear1110}, {false, nullptr}}};
         constexpr std::array<Step, 4> unalignedFirst{{{false, &Clear1111}, {true, &Clear0000}, {false, &Clear1110}, {true, nullptr}}};
         const bool watch = AgcDriver::GuestMemory::WriteWatched();
-        constexpr std::size_t PerMemory = 6;
+        constexpr std::size_t PerMemory = 7;
         std::vector<std::unique_ptr<GuestBlock>> blocks;
         for (std::size_t i = 0; i < (watch ? 2u : 1u) * PerMemory; ++i) blocks.push_back(std::make_unique<GuestBlock>(i >= PerMemory));
         std::vector<std::string> failures;
@@ -540,6 +558,7 @@ int main() {
             run([&] { dispatches += Dispatches(*device, *set[3], unalignedFirst, name); });
             run([&] { samples += Samples(*device, *set[4], true, Clear0000, name); });
             run([&] { samples += Samples(*device, *set[5], false, Clear0001, name); });
+            run([&] { LoggedKeys(*device, *set[6], name); });
         }
         if (!failures.empty()) {
             for (const auto& failure : failures) std::cerr << failure << '\n';
