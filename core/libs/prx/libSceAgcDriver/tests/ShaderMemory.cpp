@@ -9074,6 +9074,24 @@ void verifyPointerChainImageTable() {
         std::uint32_t lastWord = 0;
         std::memcpy(&lastWord, region->bytes.data() + (pendingFirst + pendingBytes - sizeof(lastWord) - region->guestAddress), sizeof(lastWord));
         require(lastWord == descriptors[0][15], "pointer chain image table: an indirect layout-only column took the known value of a pending descriptor dword instead of waiting for its write");
+        static bool landed = false;
+        landed = false;
+        struct FlushReset {
+            ~FlushReset() { AgcDriver::GuestMemory::SetFlushHook(nullptr); }
+        } flushReset;
+        AgcDriver::GuestMemory::SetFlushHook([](std::uint64_t at, std::size_t bytes) {
+            if (at < pendingFirst + pendingBytes && pendingFirst < at + bytes) landed = true;
+        });
+        const auto whollyKnown = +[](std::uint64_t at, std::size_t bytes, std::span<std::byte> known) -> AgcDriver::ShaderMemory::PendingWrite {
+            using Pending = AgcDriver::ShaderMemory::PendingWrite;
+            if (landed || at >= pendingFirst + pendingBytes || at + bytes <= pendingFirst) return Pending::None;
+            if (at < pendingFirst || at + bytes > pendingFirst + pendingBytes) return Pending::Sync;
+            if (known.size() == bytes) std::memcpy(known.data(), reinterpret_cast<const void*>(at), bytes);
+            return Pending::KnownValue;
+        };
+        AgcDriver::ShaderMemory whollyKnownMemory({}, whollyKnown);
+        const auto whollyKnownCapture = whollyKnownMemory.Capture(bindlessRequest);
+        require(landed && whollyKnownCapture->snapshot.tables.layoutOnly, "pointer chain image table: an indirect layout-only column did not wait for a pending descriptor write whose whole value is known");
     }
 
     auto phiCode = code;

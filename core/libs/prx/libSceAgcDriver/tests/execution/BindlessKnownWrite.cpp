@@ -47,6 +47,8 @@ using AgcDriver::Graphics::Require;
 constexpr std::size_t BlockBytes = 0x10000;
 constexpr std::size_t TableOffset = 0x1000;
 constexpr std::size_t SourceOffset = 0x8000;
+constexpr std::size_t RecordsOffset = 0xa000;
+constexpr std::size_t LinkOffset = 0xb000;
 constexpr std::size_t CopyBytes = 4096;
 constexpr std::size_t DescriptorBytes = 32;
 constexpr std::uint32_t OldWord = 0x01010101u;
@@ -84,13 +86,23 @@ std::array<std::uint32_t, 4> Buffer(std::uint64_t address, std::uint32_t bytes) 
 void FillRoot(const GuestBlock& block) {
     const auto keys = Buffer(block.Address(0x100), 32u);
     const auto output = Buffer(block.Address(0x200), 16u);
+    const auto records = Buffer(block.Address(RecordsOffset), 4096u);
+    const std::array<std::uint64_t, 2> pointers{block.Address(LinkOffset), block.Address(TableOffset)};
     std::copy(keys.begin(), keys.end(), block.Words(0));
     std::copy(output.begin(), output.end(), block.Words(0x10));
+    std::copy(records.begin(), records.end(), block.Words(0x30));
+    std::memcpy(block.Words(RecordsOffset + 8u), &pointers[0], sizeof(pointers[0]));
+    std::memcpy(block.Words(LinkOffset + 0x10u), &pointers[1], sizeof(pointers[1]));
 }
 
 std::vector<std::uint32_t> PointerTableCode(std::uint32_t records) {
     return {0xf4080200u, 0xfa000000u, 0xf4080700u, 0xfa000010u, 0xf4080800u, 0xfa000020u, 0x7e200500u, 0x8f108210u, 0xf4200444u, 0x20000000u,
         0x8711ff11u, records - 1u, 0x8f128511u, 0xf40c0900u, 0x24000000u | static_cast<std::uint32_t>(TableOffset), 0xf09c0f08u, 0x01090000u, 0xe0700000u, 0x80070000u, 0xbf810000u};
+}
+
+std::vector<std::uint32_t> PointerChainCode() {
+    return {0xf4080200u, 0xfa000000u, 0xf4080700u, 0xfa000010u, 0xf4080800u, 0xfa000020u, 0xf4080100u, 0xfa000030u, 0x7e200500u, 0x8f108210u, 0xf4200444u, 0x20000000u, 0x8711ff11u,
+        0x000000ffu, 0x8f128411u, 0xf4240b02u, 0x24000008u, 0xf4040b96u, 0xfa000010u, 0xf40c0917u, 0xfa000020u, 0xf09c0f08u, 0x01090000u, 0xe0700000u, 0x80070000u, 0xbf810000u};
 }
 
 std::shared_ptr<const ShaderRecompiler::ResourceCapture> Capture(const GuestBlock& block, const std::vector<std::uint32_t>& code, std::uint64_t codeAddress) {
@@ -156,9 +168,10 @@ int Run(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
         std::vector<std::uint32_t> code;
         std::uint64_t codeAddress;
     };
-    const std::array<Case, 2> cases{{
+    const std::array<Case, 3> cases{{
         {"a table the copy covers in part", PointerTableCode(2u * CopyBytes / DescriptorBytes), 0x31000u},
         {"a table the copy covers whole", PointerTableCode(CopyBytes / DescriptorBytes), 0x32000u},
+        {"a descriptor behind a pointer chain", PointerChainCode(), 0x33000u},
     }};
     for (const auto& item : cases) {
         const auto copy = RecordCopy(device, block);
