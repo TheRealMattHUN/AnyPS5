@@ -337,34 +337,54 @@ void ProveHinted(AgcDriver::VulkanDevice& device) {
         std::puts("image table large: memory outside the write watch has no untracked hint here, the hinted case is skipped");
         return;
     }
-    const auto expectNone = [&](const std::string& what, const auto& step) {
+    const auto measure = [](const std::string& what, const auto& step) {
         const auto before = AgcDriver::Graphics::ImageTableReuses();
         step();
         const auto after = AgcDriver::Graphics::ImageTableReuses();
         const auto compared = after.precompared - before.precompared;
         const auto used = after.precompareUsed - before.precompareUsed;
-        std::printf("image table large: hinted textures, %s: %llu compared ahead, %llu used\n", what.c_str(), static_cast<unsigned long long>(compared), static_cast<unsigned long long>(used));
-        Require(compared == 0u && used == 0u, "image table large: " + what + " compared textures ahead that have an untracked hint");
+        const auto skipped = after.lookupsSkipped - before.lookupsSkipped;
+        std::printf("image table large: hinted textures, %s: %llu compared ahead, %llu used, %llu lookups skipped\n", what.c_str(), static_cast<unsigned long long>(compared), static_cast<unsigned long long>(used), static_cast<unsigned long long>(skipped));
+        return Step{compared, used, skipped};
+    };
+    const auto expectNone = [&](const std::string& what, const auto& step) {
+        const auto measured = measure(what, step);
+        Require(measured.compared == 0u && measured.used == 0u, "image table large: " + what + " compared textures ahead whose untracked hint did not change");
     };
     std::shared_ptr<ShaderResources> resources;
     const auto build = [&] { resources = std::make_shared<ShaderResources>(device.graphicsContext(), shader); };
     const auto prove = [&] { return resources->Revalidate(shader); };
     expectNone("the first build", build);
     AgcDriver::GuestMemory::BumpCollectEpoch();
-    expectNone("a build in the next epoch", build);
+    measure("a build in the next epoch", build);
     Require(resources->Reusable(), "image table large: the build over hinted textures is not reusable");
     for (const char* what : {"a proof of the unchanged table", "a second proof of the unchanged table"}) {
         AgcDriver::GuestMemory::BumpCollectEpoch();
         expectNone(what, [&] { Require(prove(), std::string("image table large: ") + what + " failed over hinted textures"); });
     }
     for (std::uint32_t texture = 0; texture < Records; ++texture) Fill(block, texture, 0.25f);
-    for (const char* what : {"a proof after the CPU stored the same bytes", "the proof after that"}) {
+    const auto proveAgain = [&](const char* what) {
         AgcDriver::GuestMemory::BumpCollectEpoch();
-        expectNone(what, [&] { Require(prove(), std::string("image table large: ") + what + " failed over hinted textures"); });
-    }
+        return measure(what, [&] { Require(prove(), std::string("image table large: ") + what + " failed over hinted textures"); });
+    };
+    Require(proveAgain("a proof after the CPU stored the same bytes").compared == Records, "image table large: a proof did not compare the hinted textures the CPU stored to ahead");
+    proveAgain("the proof after that");
+    Require(proveAgain("the second proof after that").compared == 0u, "image table large: hinted textures were compared again after a compare found them unchanged");
     Fill(block, 51, 0.375f);
     AgcDriver::GuestMemory::BumpCollectEpoch();
-    expectNone("a proof after a CPU write", [&] { Require(!prove(), "image table large: a proof kept a hinted texture the CPU wrote"); });
+    measure("a proof after a CPU write", [&] { Require(!prove(), "image table large: a proof kept a hinted texture the CPU wrote"); });
+
+    for (int epoch = 0; epoch < 3; ++epoch) {
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        measure("a build that settles the hints", build);
+    }
+    const auto reused = measure("the same table in the same epoch", build);
+    Require(reused.compared == 0u && reused.skipped == Records, "image table large: a reused table of unchanged hinted textures did not skip every lookup without a compare");
+    constexpr std::size_t written = 49;
+    const auto kept = resources->SampledTextures().at(written);
+    Fill(block, written, 0.5f);
+    const auto stored = measure("an entry the CPU wrote in the same epoch", build);
+    Require(stored.skipped + 1u == Records && resources->SampledTextures().at(written) != kept, "image table large: a write to a hinted texture did not leave exactly its entry of the reused table to a full lookup");
 }
 
 ShaderRecompiler::RecompileResult SetUpTable(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
@@ -653,6 +673,11 @@ int main(int argc, char** argv) {
         if (!AgcDriver::GuestMemory::WriteWatched()) {
             std::puts("guest memory has no write watch: the large image table test is skipped");
             return VulkanTestSkipped;
+        }
+        if (indexed) {
+            ProveIndexed(*device);
+            std::puts("image table large tests passed");
+            return 0;
         }
         for (const bool loose : {false, true}) {
             Run(*device, true, loose, true);

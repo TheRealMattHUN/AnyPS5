@@ -722,6 +722,8 @@ void PrecompareLookups(std::span<const PrecompareCandidate> candidates, std::siz
         std::size_t bytes;
         const std::vector<std::uint64_t>* digests;
         const std::vector<std::byte>* snapshot;
+        std::array<std::uint64_t, 4>* untracked;
+        std::array<std::uint64_t, 4> key;
     };
     std::vector<PrecompareCandidate> unstale;
     if (DepthPlanesStale()) {
@@ -745,7 +747,7 @@ void PrecompareLookups(std::span<const PrecompareCandidate> candidates, std::siz
     for (const auto& candidate : candidates) {
         const auto found = findTexture(cache, candidate.key);
         if (found == cache.entries.end()) continue;
-        const auto& entry = *found;
+        auto& entry = *found;
         if (entry.source != nullptr || entry.slabs.has_value() || entry.serial == 0 || entry.generation != 0 || entry.keys != DccKeys::Uncompressed || entry.surfaceBytes != candidate.bytes) continue;
         const auto& digests = entry.digestMemo.Digests();
         const bool digested = digests.size() == GuestMemory::DigestPages(candidate.address, static_cast<std::size_t>(candidate.bytes)) && !digests.empty();
@@ -756,16 +758,18 @@ void PrecompareLookups(std::span<const PrecompareCandidate> candidates, std::siz
             if (StorageTexture::AnyPendingOverlaps(range)) continue;
         }
         if (!seen.insert(entry.serial).second) continue;
-        jobs.push_back({entry.serial, candidate.address, static_cast<std::size_t>(candidate.bytes), digested ? &digests : nullptr, digested ? nullptr : &entry.bytes});
+        jobs.push_back({entry.serial, candidate.address, static_cast<std::size_t>(candidate.bytes), digested ? &digests : nullptr, digested ? nullptr : &entry.bytes, &entry.untracked, {}});
         total += candidate.bytes;
     }
     if (jobs.size() < minimumEntries || total < minimumBytes) return;
-    std::erase_if(jobs, [&](const Job& job) {
-        if (untrackedKey(job.address, job.bytes)[0] == 0) return false;
-        total -= job.bytes;
-        return true;
-    });
-    if (jobs.size() < minimumEntries || total < minimumBytes) return;
+    auto& precompared = Precompared();
+    precompared.pendingSerial = pendingSerial;
+    for (auto& job : jobs) {
+        job.key = untrackedKey(job.address, job.bytes);
+        if (job.key[0] != 0 && job.key == *job.untracked) precompared.equal[job.serial] = true;
+    }
+    std::erase_if(jobs, [&](const Job& job) { return precompared.equal.contains(job.serial); });
+    if (jobs.empty()) return;
     std::vector<std::uint8_t> equal(jobs.size(), 2u);
     const std::function<void(std::size_t)> compare = [&](std::size_t index) {
         const auto& job = jobs[index];
@@ -777,10 +781,9 @@ void PrecompareLookups(std::span<const PrecompareCandidate> candidates, std::siz
         }
     };
     if (!ParallelRun(jobs.size(), compare)) return;
-    auto& precompared = Precompared();
-    precompared.pendingSerial = pendingSerial;
     for (std::size_t index = 0; index < jobs.size(); ++index) {
         if (equal[index] != 2u) precompared.equal[jobs[index].serial] = equal[index] == 1u;
+        if (equal[index] == 1u && jobs[index].key[0] != 0) *jobs[index].untracked = jobs[index].key;
     }
     TextureCounts().precompared.fetch_add(jobs.size(), std::memory_order_relaxed);
     if (const auto hook = precompareHookForTest.load(std::memory_order_acquire)) hook();
