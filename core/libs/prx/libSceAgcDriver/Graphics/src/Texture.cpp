@@ -8277,7 +8277,7 @@ bool StorageTexture::PendingUnchangedOver(std::uint64_t since, std::uint64_t add
 
 void StorageTexture::bumpPendingOwn() const {
     BumpPendingSerial(descriptor.baseAddress, guestBytes);
-    if (descriptor.dccAddress != 0) BumpPendingSerial(descriptor.dccAddress, DccKeyBytes(guestBytes));
+    if (descriptor.dccAddress != 0) BumpPendingSerial(descriptor.dccAddress, DccKeyCount(descriptor, guestBytes));
 }
 
 bool StorageTexture::ScanPending(std::span<PendingQuery> queries) {
