@@ -141,7 +141,14 @@ void ServeBindlessTables(const Context& context, Recorder& recorder, std::span<c
     if (context.textureService == nullptr) return;
     std::vector<std::uint64_t> served;
     served.reserve(tables.size());
-    for (const auto& registration : tables) served.push_back(context.textureService->Register(registration));
+    const auto pending = Recorder::PendingWriteSnapshot();
+    for (const auto& registration : tables) {
+        served.push_back(context.textureService->Register(registration));
+        const auto bytes = static_cast<std::size_t>(static_cast<std::uint64_t>(registration.records - 1u) * registration.stride + registration.dwords * 4u);
+        if (!Recorder::SnapshotOverlaps(pending.get(), registration.base, bytes)) continue;
+        Recorder::CountSync(2);
+        recorder.SyncThrough(registration.base, bytes);
+    }
     context.textureService->Serve(served, recorder);
 }
 
