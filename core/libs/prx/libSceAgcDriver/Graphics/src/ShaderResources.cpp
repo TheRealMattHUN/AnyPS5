@@ -3695,7 +3695,7 @@ bool CachedTableTextures(ReusedTable& table, std::vector<std::shared_ptr<Texture
     } else {
         table.cachedErasures = std::numeric_limits<std::uint64_t>::max();
         entries.clear();
-        entries.reserve(table.queries.size());
+        entries.reserve(table.queries.size() + table.committed.size());
         for (std::size_t position = 0; position < table.elements.size(); ++position) {
             const auto& element = table.elements[table.order.empty() ? position : table.order[position]];
             if (element.rejected || element.live || element.substitute || element.partner) continue;

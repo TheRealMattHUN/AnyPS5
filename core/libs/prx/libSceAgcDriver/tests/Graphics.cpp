@@ -11230,8 +11230,8 @@ public:
         GuestArena::GuestArenaReset_nid_postfix(base, 2u * Half);
         GuestArena::GuestArenaRelease_nid_postfix(base, 2u * Half);
 #else
-        munmap(base, 2u * Half);
         GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(base, Half);
+        munmap(base, 2u * Half);
 #endif
     }
 
