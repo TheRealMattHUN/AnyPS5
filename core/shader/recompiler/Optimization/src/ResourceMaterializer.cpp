@@ -1804,7 +1804,8 @@ private:
         const std::vector<std::uint64_t> outside;
         if (memoized && ReuseLayout(key, records, outside, true)) return true;
         const auto firstOffset = static_cast<std::uint64_t>(column.addend) + column.offset;
-        const auto lastOffset = firstOffset + static_cast<std::uint64_t>(records.keys - 1u) * column.stride + static_cast<std::uint64_t>(column.dwordCount) * sizeof(std::uint32_t);
+        const auto bytes = static_cast<std::uint64_t>(column.dwordCount) * sizeof(std::uint32_t);
+        const auto lastOffset = firstOffset + static_cast<std::uint64_t>(records.keys - 1u) * column.stride + bytes;
         const auto first = records.base + firstOffset;
         const auto last = records.base + lastOffset;
         if (first > last) return false;
@@ -1813,8 +1814,9 @@ private:
             const bool accessible = PageAccessible(page, records.base, records.base + records.size);
             checks.pages.emplace_back(page, accessible);
             if (!accessible) return false;
-            if (page > std::numeric_limits<std::uint64_t>::max() - PageBytes) break;
             page += PageBytes;
+            const auto record = page < first + bytes ? 0u : (page - first - bytes) / column.stride + 1u;
+            page = std::max(page, (first + record * column.stride) & ~(PageBytes - 1u));
         }
         records.contents = {};
         records.contents.codes = SharedValues<std::uint32_t>(std::vector<std::uint32_t>(records.keys, 0u));

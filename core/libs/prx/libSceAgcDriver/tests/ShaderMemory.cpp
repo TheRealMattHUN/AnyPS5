@@ -9288,6 +9288,38 @@ void verifyBindlessLazyLayoutFallbacks() {
     require(second->bindlessTables.size() == 1u && second->bindlessTables[0].base == tableAddress && second->bindlessTables[0].records == 2u && second->bindlessTables[0].stride == 32u && second->bindlessTables[0].dwords == 8u, "bindless lazy layouts: the repeated inaccessible span registered unmapped records");
 }
 
+void verifyBindlessLazySparseColumn() {
+    using namespace ShaderRecompiler;
+    if (std::getenv("APS5_NO_BINDLESS_UNREAD_TABLES") != nullptr) return;
+    constexpr std::uint32_t Stride = 1u << 29u;
+    constexpr std::uint64_t Heap = 0x40000000u;
+    alignas(4096) static TableGuest guest;
+    FillTableSrt(guest, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(Heap)), 0u, Stride + 32u);
+    auto code = TableWholeCode;
+    const auto shift = std::find(code.begin(), code.end(), 0x8f108510u);
+    require(shift != code.end(), "bindless lazy sparse column: the program has no key shift");
+    *shift = 0x8f109d10u;
+    const auto userData = TableUserData(guest);
+    const std::array<MemoryRegion, 1> regions{{{reinterpret_cast<std::uintptr_t>(guest.srt.data()), std::as_bytes(std::span(guest.srt))}}};
+    auto request = TableRequest(code, userData);
+    request.target.bindlessImages = true;
+    request.context.memory = regions;
+    RequestMemoryView view(regions);
+    auto runtime = view.MakeRuntime(userData, request.shader.codeAddress);
+    static std::uint32_t heapChecks = 0;
+    heapChecks = 0;
+    runtime.accessible = +[](void*, std::uint64_t address, std::uint64_t) {
+        if (address >= Heap && address < Heap + Stride + 32u) ++heapChecks;
+        return true;
+    };
+    const auto capture = CaptureResources(request, runtime);
+    const auto& column = capture->snapshot.tables.tables.at(0);
+    require(column.stride == Stride && column.keys == 2u && column.layoutOnly && column.lazyLinear, "bindless lazy sparse column: the column did not take the lazy linear path");
+    require(heapChecks == 2u, ("bindless lazy sparse column: 2 records took " + std::to_string(heapChecks) + " page checks").c_str());
+    const auto result = Recompile(request, *capture);
+    require(result->bindlessTables.size() == 1u && result->bindlessTables[0].base == Heap && result->bindlessTables[0].records == 2u && result->bindlessTables[0].stride == Stride, "bindless lazy sparse column: the registration is wrong");
+}
+
 void verifyPointerHopRuntimeHeap() {
     using namespace ShaderRecompiler;
     static TableTexture textures[2];
@@ -18617,6 +18649,7 @@ int main(int argc, char** argv) {
             verifyBindlessLazyTableColumns();
             verifyBindlessSharedPageAccess();
             verifyBindlessLazyLayoutFallbacks();
+            verifyBindlessLazySparseColumn();
             std::cout << "Bindless lazy table columns passed\n";
             return 0;
         }
