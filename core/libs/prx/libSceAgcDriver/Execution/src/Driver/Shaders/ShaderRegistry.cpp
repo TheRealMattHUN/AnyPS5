@@ -2025,7 +2025,10 @@ ShaderRecompiler::PreparedShaderInvocation InvocationFor(const ShaderSnapshot& s
             throw DrawCompilePending("the draw's shader is still being prepared at registration");
         }
     }
-    AwaitRegisteredPreparation(*snapshot.prepared, lock);
+    {
+        const PipelineBuildClockPause pause(pausePreparation && snapshot.prepared->pending);
+        AwaitRegisteredPreparation(*snapshot.prepared, lock);
+    }
     if (std::ranges::find(snapshot.prepared->convertedSamples, codeOffset) != snapshot.prepared->convertedSamples.end()) source.context.convertedSamples = true;
     if (std::ranges::find(snapshot.prepared->layerRowSamples, codeOffset) != snapshot.prepared->layerRowSamples.end()) source.context.layerRowSamples = true;
     auto invocationRequest = source;
@@ -3091,7 +3094,7 @@ void AwaitRegistrationPreparation() {
     if (auto* pool = RegistrationPreparePool::Existing()) pool->AwaitSubmitted();
 }
 
-void AwaitReferencedPreparations(const ShaderRegistry& registry, std::span<const std::uint64_t> addresses) {
+void AwaitReferencedPreparations(const ShaderRegistry& registry, std::span<const std::uint64_t> addresses, bool pausePreparation) {
     for (const auto address : addresses) {
         auto found = registry.upper_bound(address);
         if (found == registry.begin()) continue;
@@ -3104,6 +3107,7 @@ void AwaitReferencedPreparations(const ShaderRegistry& registry, std::span<const
                 if (!prepared.pending) continue;
             }
             prepared.demanded.store(true);
+            const PipelineBuildClockPause pause(pausePreparation && snapshot->type == 0);
             const HostStall::Scope stall;
             if (auto* pool = RegistrationPreparePool::Existing()) pool->AwaitOwned(prepared);
         }
