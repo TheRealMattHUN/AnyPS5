@@ -261,7 +261,7 @@ void CompareClamped(const AgcDriver::VulkanDevice& device, const ShaderRecompile
     lane.imageViewMinLodExtension = true;
     lane.shaderImageMinLod = true;
     const auto plain = CompareLevels(lane, result, 0u);
-    const auto clamped = CompareLevels(lane, result, 0x100u);
+    const auto clamped = CompareLevels(lane, result, 0x80u);
     std::printf("image table large: compares used by a build and a proof: %llu and %llu, with a minimum LOD %llu and %llu\n", static_cast<unsigned long long>(plain[0]), static_cast<unsigned long long>(plain[1]), static_cast<unsigned long long>(clamped[0]), static_cast<unsigned long long>(clamped[1]));
     Require(plain[0] != 0u && plain[1] != 0u, "image table large: a table of two-level textures did not use its compares");
     Require(clamped == plain, "image table large: entries with a minimum LOD clamp did not use their compares");
