@@ -1514,28 +1514,39 @@ void CheckUnwatchKeepsRewatchOfOtherPages() {
     Require(written.size() == 1 && written[0] == std::pair(import, import + 4096), "a rewatched page was listed as a CPU store after another page of its block left the watch");
 }
 
-void CheckStoreWhileUnwatchedIsListedAfterPrivateRewatch() {
+void CheckStoreWhileUnwatchedIsListed(bool privateWalk) {
     ImportFixture fixture(2 * Block, 2 * Block);
     const auto import = fixture.Base();
     std::vector<std::pair<std::uint64_t, std::uint64_t>> written;
     const auto since = CollectWrittenBlocks(import, Block, std::numeric_limits<std::uint64_t>::max(), written);
     UnwatchImport(import, Block / 2);
     *reinterpret_cast<volatile std::uint8_t*>(import + 4096) = 0x22;
-    Require(RewatchPrivate(import, Block / 2), "a private range did not return to the write watch");
+    if (privateWalk) Require(RewatchPrivate(import, Block / 2), "a private range did not return to the write watch");
+    else Rewatch(PageSpan(import, Block / 2));
     Require(Watched(import, Block), "the rewatched range is not watched");
     Require(!OnlyRewatchedSince(import, Block, since), "a CPU store made while unwatched read as only a rewatch");
     CollectWrittenBlocks(import, Block, since, written, true);
     Require(written.size() == 1 && written[0] == std::pair(import + 4096, import + 8192), "a CPU store made while unwatched was hidden by the rewatch");
 }
 
-void CheckStoredBlockStaysComparableAfterPrivateRewatch() {
+void CheckStoreWhileUnwatchedIsListedAfterRewatch() {
+    CheckStoreWhileUnwatchedIsListed(false);
+}
+
+void CheckStoreWhileUnwatchedIsListedAfterPrivateRewatch() {
+    CheckStoreWhileUnwatchedIsListed(true);
+}
+
+void CheckStoredBlockStaysComparable(bool privateWalk) {
     ImportFixture fixture(2 * Block, 2 * Block);
     const auto import = fixture.Base();
     std::vector<std::pair<std::uint64_t, std::uint64_t>> written;
     const auto since = CollectWrittenBlocks(import, Block, std::numeric_limits<std::uint64_t>::max(), written);
     UnwatchImport(import, Block);
     *reinterpret_cast<volatile std::uint8_t*>(import + 4096) = 0x22;
-    Require(RewatchPrivate(import, Block), "a private block did not return to the write watch");
+    if (privateWalk) Require(RewatchPrivate(import, Block), "a private block did not return to the write watch");
+    else Rewatch(PageSpan(import, Block));
+    Require(Watched(import, Block), "the rewatched block is not watched");
     Require(!OnlyRewatchedSince(import, Block, since), "a CPU store made while unwatched read as only a rewatch");
     Require(Rewatched(import, Block), "a block whose CPU store the rewatch collected does not read as rewatched");
     const std::array<std::uint64_t, 1> ungenerated{0};
@@ -1545,6 +1556,14 @@ void CheckStoredBlockStaysComparableAfterPrivateRewatch() {
     Require(rewatched[0] == 1, "a block whose CPU store the rewatch collected is not offered for comparison to a copy made while it was out of the watch");
     RewatchedBlocks(import, Block, generated, rewatched);
     Require(rewatched[0] == 0, "a block whose CPU store the rewatch collected reads as only rewatched since a generation");
+}
+
+void CheckStoredBlockStaysComparableAfterRewatch() {
+    CheckStoredBlockStaysComparable(false);
+}
+
+void CheckStoredBlockStaysComparableAfterPrivateRewatch() {
+    CheckStoredBlockStaysComparable(true);
 }
 
 void CheckStoredPagesStayComparableAfterNeighbourUnwatch() {
@@ -1731,7 +1750,7 @@ void CheckRewatchImportPages() {
     CheckRewatchImportBesideUnwatchedImport();
     CheckRewatchIsNotListedAsAStore();
     std::string failures;
-    for (const auto check : {&CheckRewatchesOfOneBlockAreNotListed, &CheckRewatchBeforeSecondUnwatchIsListed, &CheckUnwatchKeepsRewatchOfOtherPages, &CheckUnwatchKeepsRewatchProofOfOtherPages, &CheckStoreWhileUnwatchedIsListedAfterPrivateRewatch, &CheckStoredBlockStaysComparableAfterPrivateRewatch, &CheckStoredPagesStayComparableAfterNeighbourUnwatch, &CheckRefusedPrivateRewatchKeepsStore, &CheckThrowingPrivateRewatchKeepsStore, &CheckPrivateRewatchHonorsExplicitUnwatch, &CheckRewatchShowsDriverStores, &CheckPrivateRewatchShowsDriverStores}) {
+    for (const auto check : {&CheckRewatchesOfOneBlockAreNotListed, &CheckRewatchBeforeSecondUnwatchIsListed, &CheckUnwatchKeepsRewatchOfOtherPages, &CheckUnwatchKeepsRewatchProofOfOtherPages, &CheckStoreWhileUnwatchedIsListedAfterRewatch, &CheckStoreWhileUnwatchedIsListedAfterPrivateRewatch, &CheckStoredBlockStaysComparableAfterRewatch, &CheckStoredBlockStaysComparableAfterPrivateRewatch, &CheckStoredPagesStayComparableAfterNeighbourUnwatch, &CheckRefusedPrivateRewatchKeepsStore, &CheckThrowingPrivateRewatchKeepsStore, &CheckPrivateRewatchHonorsExplicitUnwatch, &CheckRewatchShowsDriverStores, &CheckPrivateRewatchShowsDriverStores}) {
         try {
             check();
         } catch (const std::exception& error) {
