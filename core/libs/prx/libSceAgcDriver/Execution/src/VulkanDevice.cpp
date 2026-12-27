@@ -4052,7 +4052,7 @@ void VulkanDevice::PrepareForReplacement() {
 void VulkanDevice::CloseHandoverRequests() {
     state->handoverClosed.store(true, std::memory_order_release);
     state->prebuildStop.request_stop();
-    if (state->device != VK_NULL_HANDLE) Graphics::RetireHandoverRequests(state->device);
+    if (state->device != VK_NULL_HANDLE) Graphics::RetireHandoverRequests(graphicsContext());
 }
 
 void VulkanDevice::DropGraphicsPipelines() {

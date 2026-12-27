@@ -17673,12 +17673,30 @@ void pipelineHandoverRequestTests() {
     Require(request(released, 45) && pool.size() == 1, "a request of a new device was not queued");
     const auto beforeRelease = HandoverPipelineTotals();
     const auto createdBeforeRelease = mock.pipelineCreateCount;
-    RetireHandoverRequests(released.device);
+    RetireHandoverRequests(released);
     Require(!request(released, 46) && pool.size() == 1 && since(beforeRelease).refused[static_cast<std::size_t>(HandoverRefusal::Retired)] == 1, "a request of a device whose hand-over requests were closed was admitted");
     runPool();
     Require(since(beforeRelease).dropped == 1 && since(beforeRelease).prebuilt == 0 && mock.pipelineCreateCount == createdBeforeRelease, "a request queued before its device's hand-over requests were closed was built");
     ClearCachedPipelines(released.device);
     Require(mock.live == 0, "closing a device's hand-over requests leaked Vulkan objects");
+
+    auto closed = context;
+    closed.device = makeHandle<VkDevice>();
+    closed.bufferPool = std::make_shared<BufferPool>(closed);
+    RetireHandoverRequests(closed);
+    static_cast<void>(build(closed, 54));
+    Require(!request(closed, 55) && pool.empty(), "a draw on a device whose hand-over requests were closed opened them again, so a late request was queued on a device about to be destroyed");
+    ClearCachedPipelines(closed.device);
+    static_cast<void>(build(closed, 54));
+    Require(!request(closed, 55) && pool.empty(), "clearing the pipelines of a device whose hand-over requests were closed let its next draw open them again");
+    ClearCachedPipelines(closed.device);
+    auto reused = closed;
+    reused.bufferPool = std::make_shared<BufferPool>(reused);
+    static_cast<void>(build(reused, 56));
+    Require(request(reused, 57) && pool.size() == 1, "a new device with the handle of a closed one still refused requests after its first draw");
+    runPool();
+    ClearCachedPipelines(reused.device);
+    Require(mock.live == 0, "reusing the handle of a closed device leaked Vulkan objects");
 
     auto submitted = context;
     submitted.device = makeHandle<VkDevice>();
@@ -17702,7 +17720,7 @@ void pipelineHandoverRequestTests() {
     while (!offering.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < offerDeadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     std::atomic<bool> queuedAtClose{false};
     std::thread closingRequests([&] {
-        RetireHandoverRequests(submitted.device);
+        RetireHandoverRequests(submitted);
         queuedAtClose.store(offerQueued.load(std::memory_order_acquire), std::memory_order_release);
     });
     const auto retireDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);

@@ -34,8 +34,9 @@
 #include <deque>
 #include <future>
 #include <list>
+#include <map>
 #include <mutex>
-#include <set>
+#include <optional>
 #include <spirv/unified1/GLSL.std.450.h>
 #include <spirv/unified1/spirv.hpp>
 #include <stdexcept>
@@ -1931,7 +1932,7 @@ struct PipelineStore {
         std::shared_future<std::shared_ptr<Pipeline>> result = promise.get_future().share();
     };
     std::unordered_map<std::uint64_t, std::shared_ptr<Build>> building;
-    std::set<VkDevice> retired;
+    std::map<VkDevice, std::optional<std::weak_ptr<BufferPool>>> retired;
     std::size_t queuedBuilds = 0;
     std::unordered_map<VkDevice, std::size_t> runningRequests;
     std::unordered_map<VkDevice, std::size_t> submittingRequests;
@@ -1957,6 +1958,14 @@ bool alive(PipelineStore::Entry& entry, const Context& context) {
         entry.tracksPool = true;
     }
     return context.bufferPool == nullptr || entry.pool.lock() == context.bufferPool;
+}
+
+void reopenRequests(PipelineStore& store, const Context& context) {
+    const auto found = store.retired.find(context.device);
+    if (found == store.retired.end()) return;
+    const auto& closed = found->second;
+    if (closed.has_value() && !closed->owner_before(context.bufferPool) && !context.bufferPool.owner_before(*closed)) return;
+    store.retired.erase(found);
 }
 
 // Drops an entry of a device that is gone: its objects went with the device, so they are forgotten,
@@ -2180,7 +2189,7 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
     {
         std::lock_guard lock(store.mutex);
         reportPipelines(store);
-        if (!buildingRequest && !store.retired.empty()) store.retired.erase(context.device);
+        if (!buildingRequest) reopenRequests(store, context);
         if (buildingRequest && store.retired.contains(context.device)) return nullptr;
         if (auto pipeline = lookup(collision)) {
             ++store.hits;
@@ -2799,10 +2808,11 @@ bool RequestCachedPipeline(const Context& context, const State& state, const Ver
     return false;
 }
 
-void RetireHandoverRequests(VkDevice device) {
+void RetireHandoverRequests(const Context& context) {
+    const auto device = context.device;
     auto& store = Pipelines();
     std::unique_lock lock(store.mutex);
-    store.retired.insert(device);
+    store.retired.insert_or_assign(device, context.bufferPool);
     store.requestsSettled.wait(lock, [&] { return !store.submittingRequests.contains(device); });
     for (auto it = store.building.begin(); it != store.building.end();) {
         if (it->second->device == device && it->second->queued) {
@@ -2861,7 +2871,7 @@ void ClearCachedPipelines(VkDevice device) {
     std::vector<std::shared_future<std::shared_ptr<Pipeline>>> running;
     {
         std::lock_guard lock(store.mutex);
-        store.retired.insert(device);
+        store.retired.try_emplace(device);
         for (auto it = store.building.begin(); it != store.building.end();) {
             if (it->second->device != device) {
                 ++it;
