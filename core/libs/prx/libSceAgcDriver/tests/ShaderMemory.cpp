@@ -8459,6 +8459,30 @@ void verifyPointerImageTable() {
             const auto& pendingColumn = pendingCapture->snapshot.tables.tables.at(0);
             require(pendingColumn.words.at(pendingColumn.codes.at(2)).dwords[0] == root[(Palette + 2u * 32u) / 4u], "pointer image table: the bounded bindless table with a pending descriptor write read stale words");
         }
+        {
+            auto wrappedCode = maskedCode;
+            wrappedCode.erase(wrappedCode.begin() + 10, wrappedCode.begin() + 13);
+            wrappedCode.insert(wrappedCode.begin() + 10, {0x8f128511u, 0x8712ff12u, 0x1fe0u, 0x8112ff12u, 0xffffffc0u});
+            const auto load = std::find(wrappedCode.begin(), wrappedCode.end(), 0xf40c0900u);
+            require(load != wrappedCode.end() && load + 1 != wrappedCode.end(), "pointer image table: wrapped addend: the descriptor load is missing");
+            load[1] = 0x24000000u | (Palette - 0xffffffc0u);
+            auto wrappedRequest = request(wrappedCode, 0x37000u);
+            wrappedRequest.target.bindlessImages = true;
+            const auto wrappedPlan = GetResourcePlan(wrappedRequest);
+            const auto& wrappedColumn = *wrappedPlan->descriptorSources.at(wrappedPlan->info.images.at(0).source).tableColumn;
+            require(wrappedColumn.address && wrappedColumn.stride == 32u && wrappedColumn.addend == 0xffffffc0u && wrappedColumn.offset == Palette - 0xffffffc0u && wrappedColumn.dwordCount == 8u && wrappedColumn.unkeyed && wrappedColumn.keyDomains.empty(), "pointer image table: wrapped addend: the column is wrong");
+            static std::uint64_t wrappedFirst = 0;
+            wrappedFirst = base + Palette;
+            const auto wrappedPending = +[](std::uint64_t address, std::size_t bytes, std::span<std::byte>) -> AgcDriver::ShaderMemory::PendingWrite {
+                using Pending = AgcDriver::ShaderMemory::PendingWrite;
+                return address < wrappedFirst + Entries * 32u && wrappedFirst < address + bytes ? Pending::Sync : Pending::None;
+            };
+            AgcDriver::ShaderMemory memory({}, wrappedPending);
+            const auto pendingBefore = ResourceMaterializer::TableReuse();
+            const auto pendingCapture = memory.Capture(wrappedRequest);
+            const auto pendingAfter = ResourceMaterializer::TableReuse();
+            require(!pendingCapture->snapshot.tables.layoutOnly && pendingAfter.wordsRead > pendingBefore.wordsRead, "pointer image table: a wrapped bindless column with a pending descriptor write kept only its layout");
+        }
     }
 
     auto narrowCode = maskedCode;
