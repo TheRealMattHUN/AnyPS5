@@ -1382,8 +1382,8 @@ private:
         return used && std::ranges::none_of(plan.info.samplers, [&](const SamplerResource& sampler) { return sampler.source == source; });
     }
 
-    bool ColumnWritePending(const TableColumn& column, const ColumnRecords& records) const {
-        if (runtime.pendingWrite == nullptr || records.keys == 0u || column.dwordCount == 0u) return false;
+    bool ColumnWriteUnlanded(const TableColumn& column, const ColumnRecords& records) const {
+        if (runtime.unlandedWrite == nullptr || records.keys == 0u || column.dwordCount == 0u) return false;
         const auto lastOffset = static_cast<std::uint64_t>(column.addend) + static_cast<std::uint64_t>(records.keys - 1u) * column.stride;
         const std::uint32_t descriptorBytes = column.dwordCount * 4u;
         const std::uint32_t lastImmediate = column.offset + descriptorBytes - 4u;
@@ -1392,12 +1392,12 @@ private:
             const auto first = ImageTableAbi::ScalarAddressDword(records.base, column.addend, column.offset);
             const auto last = ImageTableAbi::ScalarAddressDword(records.base, static_cast<std::uint32_t>(lastOffset), lastImmediate);
             if (!first.has_value() || !last.has_value() || *last < *first || *last - *first < descriptorBytes - 4u || *last > std::numeric_limits<std::uint64_t>::max() - 4u) return true;
-            return runtime.pendingWrite(runtime.userContext, *first, *last - *first + 4u);
+            return runtime.unlandedWrite(runtime.userContext, *first, *last - *first + 4u);
         }
         if (lastImmediate < column.offset) return true;
         const auto first = ImageTableAbi::ScalarBufferDword(column.addend, column.offset, records.size);
         if (!first.has_value()) return false;
-        return runtime.pendingWrite(runtime.userContext, records.base + *first, std::min(lastOffset + lastImmediate + 4u, records.size) - *first);
+        return runtime.unlandedWrite(runtime.userContext, records.base + *first, std::min(lastOffset + lastImmediate + 4u, records.size) - *first);
     }
 
     void ReadColumn(const TableColumn& column, ColumnRecords& records, std::uint32_t limit, bool layoutOnly) {
@@ -1510,10 +1510,12 @@ private:
             if (column.pointerKeyed && column.pointerChaseDepth != 0u) ChaseClosure(column, records, limit, readEntry);
             return;
         }
-        if (layoutOnly && !ColumnWritePending(column, records)) {
+        const bool unlanded = layoutOnly && ColumnWriteUnlanded(column, records);
+        if (layoutOnly && !unlanded) {
             ReadLayout(column, records);
             return;
         }
+        const SrtForceSyncScope forceSync(runtime, unlanded);
         const bool memoized = TableSnapshotReuse() && !records.narrowed && records.keys != 0u;
         const auto key = memoized ? KeyOf(column, records) : ColumnKey{};
         if (memoized && Reuse(key, column, records, false)) return;
