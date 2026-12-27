@@ -1547,6 +1547,19 @@ void CheckStoredBlockStaysComparableAfterPrivateRewatch() {
     Require(rewatched[0] == 0, "a block whose CPU store the rewatch collected reads as only rewatched since a generation");
 }
 
+void CheckStoredPagesStayComparableAfterNeighbourUnwatch() {
+    constexpr std::size_t Page = 4096;
+    ImportFixture fixture(2 * Block, 2 * Block);
+    const auto import = fixture.Base();
+    UnwatchImportBookkeeping(import, 4 * Page);
+    std::memset(reinterpret_cast<void*>(import), 0x22, 4 * Page);
+    Require(RewatchPrivate(import, 4 * Page), "a stored private range did not return to the write watch");
+    UnwatchImportBookkeeping(import + 8 * Page, Page);
+    Require(Watched(import, 4 * Page) && Rewatched(import, 4 * Page), "pages whose CPU stores the rewatch collected lost their comparison when another page of the block left the watch");
+    UnwatchImportBookkeeping(import, 4 * Page);
+    Require(!Rewatched(import + 4 * Page, Page), "a block without rewatched pages still reads as rewatched");
+}
+
 void ReleaseToPlaceholder(void* granule, std::size_t bytes) {
     Require(VirtualFree(granule, bytes, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) != 0, "cannot return a granule to a placeholder");
 }
@@ -1688,6 +1701,12 @@ void CheckRewatchShowsDriverStore(bool possible, bool privateWalk) {
     UnwatchImportBookkeeping(rewatched, Page);
     Rewatch(PageSpan(rewatched, Page));
     for (std::size_t piece = 0; piece < 12; ++piece) Require(!OnlyRewatchedSince(base + piece * Page, Page, settled), "a driver store dropped from the block's pieces read as only a rewatch");
+    const auto merged = TrackerGeneration();
+    for (std::size_t piece = 0; piece < 5; ++piece) Require(MarkWritten(base + piece * Page + 512, 16) != 0, "a driver store before a merge was not stamped");
+    Require(MarkWritten(base + Page, 3 * Page) != 0, "a driver store over earlier pieces was not stamped");
+    UnwatchImportBookkeeping(rewatched, Page);
+    Rewatch(PageSpan(rewatched, Page));
+    Require(!OnlyRewatchedSince(base, Page, merged), "a driver store dropped before a larger store freed its slots read as only a rewatch");
     GuestArena::GuestArenaReset_nid_postfix(memory, 2 * Block);
     GuestArena::GuestArenaRelease_nid_postfix(memory, 2 * Block);
 }
@@ -1707,7 +1726,7 @@ void CheckRewatchImportPages() {
     CheckRewatchImportBesideUnwatchedImport();
     CheckRewatchIsNotListedAsAStore();
     std::string failures;
-    for (const auto check : {&CheckRewatchesOfOneBlockAreNotListed, &CheckRewatchBeforeSecondUnwatchIsListed, &CheckUnwatchKeepsRewatchOfOtherPages, &CheckUnwatchKeepsRewatchProofOfOtherPages, &CheckStoreWhileUnwatchedIsListedAfterPrivateRewatch, &CheckStoredBlockStaysComparableAfterPrivateRewatch, &CheckRefusedPrivateRewatchKeepsStore, &CheckThrowingPrivateRewatchKeepsStore, &CheckPrivateRewatchHonorsExplicitUnwatch, &CheckRewatchShowsDriverStores, &CheckPrivateRewatchShowsDriverStores}) {
+    for (const auto check : {&CheckRewatchesOfOneBlockAreNotListed, &CheckRewatchBeforeSecondUnwatchIsListed, &CheckUnwatchKeepsRewatchOfOtherPages, &CheckUnwatchKeepsRewatchProofOfOtherPages, &CheckStoreWhileUnwatchedIsListedAfterPrivateRewatch, &CheckStoredBlockStaysComparableAfterPrivateRewatch, &CheckStoredPagesStayComparableAfterNeighbourUnwatch, &CheckRefusedPrivateRewatchKeepsStore, &CheckThrowingPrivateRewatchKeepsStore, &CheckPrivateRewatchHonorsExplicitUnwatch, &CheckRewatchShowsDriverStores, &CheckPrivateRewatchShowsDriverStores}) {
         try {
             check();
         } catch (const std::exception& error) {

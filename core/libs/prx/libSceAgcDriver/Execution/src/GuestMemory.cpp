@@ -1890,6 +1890,7 @@ struct WriteTracker {
     struct DriverPieces {
         std::uint64_t whole = 0;
         std::uint64_t dropped = 0;
+        std::uint64_t evicted = 0;
         std::array<DriverPiece, DriverPieceSlots> pieces{};
         std::uint64_t possibleWhole = 0;
         std::uint64_t possibleDropped = 0;
@@ -1910,16 +1911,9 @@ struct WriteTracker {
         }
 
         bool mayOverlap(std::uint32_t begin, std::uint32_t end, std::uint64_t generation) const {
-            if (whole > generation || possibleWhole > generation) return true;
-            const auto newer = [&](const std::array<DriverPiece, DriverPieceSlots>& stored) {
-                bool everySlot = true;
-                for (const auto& piece : stored) {
-                    if (piece.generation <= generation) everySlot = false;
-                    else if (piece.begin < end && begin < piece.end) return true;
-                }
-                return everySlot;
-            };
-            return newer(pieces) || newer(possiblePieces);
+            if (whole > generation || evicted > generation || possibleWhole > generation || possibleDropped > generation) return true;
+            const auto newer = [&](const DriverPiece& piece) { return piece.generation > generation && piece.begin < end && begin < piece.end; };
+            return std::ranges::any_of(pieces, newer) || std::ranges::any_of(possiblePieces, newer);
         }
     };
     std::unordered_map<std::uint64_t, DriverPieces> driverPieces;
@@ -1966,10 +1960,7 @@ struct WriteTracker {
 
     void forgetRewatchedPages(std::uint64_t block, std::uint64_t begin, std::uint64_t end) {
         const auto found = rewatchPages.find(block);
-        if (found == rewatchPages.end()) {
-            rewatchStamps.erase(block);
-            return;
-        }
+        if (found == rewatchPages.end()) return;
         auto& pages = found->second.pages;
         const auto blockStart = blockBegin(block);
         for (auto page = (std::max(begin, blockStart) - blockStart) / WritePageBytes; page < pages.size() && blockStart + page * WritePageBytes < end; ++page) pages[page] = 0;
@@ -2041,6 +2032,7 @@ struct WriteTracker {
             if (piece.generation < oldest->generation) oldest = &piece;
         }
         dropped = std::max(dropped, oldest->generation);
+        if (complete) entry.evicted = std::max(entry.evicted, oldest->generation);
         *oldest = {stampGeneration, from, to};
     }
 
@@ -3259,7 +3251,7 @@ void unwatchLocked(WriteTracker& tracker, std::uint64_t address, std::size_t byt
         bumpSubscriptions(address, bytes, WriteBumpSource::Unwatch);
         noteLeftWatch(address, bytes);
     }
-    if (bytes != 0 && !tracker.rewatchStamps.empty()) {
+    if (bytes != 0 && !tracker.rewatchPages.empty()) {
         for (auto block = tracker.blockOf(address); block <= tracker.blockOf(address + bytes - 1); ++block) {
             tracker.forgetRewatchedPages(block, address, address + bytes);
         }
@@ -3470,8 +3462,9 @@ static void StampRewatchedPages(WriteTracker& tracker, std::uint64_t begin, std:
         const auto noted = tracker.cpuPages.find(block);
         bool stored = false;
         for (auto page = std::max(begin, blockStart); page < std::min<std::uint64_t>(end, blockStart + WriteBlockBytes); page += WritePageBytes) {
-            if (noted != tracker.cpuPages.end() && noted->second.pages[(page - blockStart) / WritePageBytes] == walked) stored = true;
-            else tracker.notePages(tracker.rewatchPages, page, page + WritePageBytes, tracker.generation);
+            const bool collected = noted != tracker.cpuPages.end() && noted->second.pages[(page - blockStart) / WritePageBytes] == walked;
+            stored = stored || collected;
+            tracker.notePages(tracker.rewatchPages, page, page + WritePageBytes, collected ? walked : tracker.generation.load(std::memory_order_relaxed));
         }
         if (const auto found = tracker.driverPieces.find(block); found != tracker.driverPieces.end()) found->second.dropped = std::max<std::uint64_t>(found->second.dropped, tracker.generation);
         tracker.stamp(block, tracker.generation, StampKind::Cpu);
