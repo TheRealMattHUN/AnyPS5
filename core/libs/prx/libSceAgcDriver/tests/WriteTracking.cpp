@@ -1549,8 +1549,13 @@ void CheckStoredBlockStaysComparableAfterPrivateRewatch() {
 
 void CheckStoredPagesStayComparableAfterNeighbourUnwatch() {
     constexpr std::size_t Page = 4096;
+    {
+        const ImportFixture earlier(2 * Block, 2 * Block);
+        UnwatchImportBookkeeping(earlier.Base(), 2 * Block);
+    }
     ImportFixture fixture(2 * Block, 2 * Block);
     const auto import = fixture.Base();
+    Require(Watched(import, Block) && !Rewatched(import, Block), "a new import fixture kept rewatched pages of an earlier check");
     UnwatchImportBookkeeping(import, 4 * Page);
     std::memset(reinterpret_cast<void*>(import), 0x22, 4 * Page);
     Require(RewatchPrivate(import, 4 * Page), "a stored private range did not return to the write watch");
