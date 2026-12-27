@@ -104,7 +104,8 @@ alignas(256) constexpr std::array<std::uint32_t, 15> UserStore{
 
 constexpr std::uint32_t LoadFormatXyzw = 0xe00c3000u;
 constexpr std::uint32_t StoreFormatXyzw = 0xe01c0000u;
-constexpr std::size_t Word3Read = 8;
+constexpr std::size_t LoadWord3Read = 8;
+constexpr std::size_t StoreWord3Read = 6;
 constexpr std::uint32_t MoveWord3 = 0xbe8b03ffu;
 
 struct LoadRow {
@@ -233,8 +234,8 @@ void Loads(AgcDriver::VulkanDevice& device, GuestBlock& guest, Path path, std::s
         guest.Control()[6] = row.input[3] >> 24u;
         std::vector<std::uint32_t> words(RuntimeLoad.begin(), RuntimeLoad.end());
         if (path == Path::ConstantWord3) {
-            words.erase(words.begin() + Word3Read);
-            words.insert(words.begin() + Word3Read, {MoveWord3, row.input[2]});
+            words.erase(words.begin() + LoadWord3Read);
+            words.insert(words.begin() + LoadWord3Read, {MoveWord3, row.input[2]});
         }
         if (path == Path::Specialized || path == Path::Registration) words.assign(UserLoad.begin(), UserLoad.end());
         std::replace(words.begin(), words.end(), LoadFormatXyzw, opcode);
@@ -273,7 +274,12 @@ void Stores(AgcDriver::VulkanDevice& device, GuestBlock& guest, Path path, std::
     for (const auto& row : rows) {
         const auto descriptor = Descriptor(guest.Slot().data(), 0u, static_cast<std::uint32_t>(guest.Slot().size_bytes()), row.word3);
         std::copy(descriptor.begin(), descriptor.end(), guest.Control().begin());
-        const auto source = path == Path::Runtime ? std::span<const std::uint32_t>(RuntimeStore) : std::span<const std::uint32_t>(UserStore);
+        std::vector<std::uint32_t> source(RuntimeStore.begin(), RuntimeStore.end());
+        if (path == Path::ConstantWord3) {
+            source.erase(source.begin() + StoreWord3Read);
+            source.insert(source.begin() + StoreWord3Read, {MoveWord3, row.word3});
+        }
+        if (path == Path::Specialized || path == Path::Registration) source.assign(UserStore.begin(), UserStore.end());
         alignas(256) std::array<std::uint32_t, 32> code{};
         std::replace_copy(source.begin(), source.end(), code.begin(), StoreFormatXyzw, opcode);
         if (opcode != StoreFormatXyzw) {
@@ -318,7 +324,7 @@ int main() {
             Loads(*device, guest, path, LoadRows);
             D16LoadForms(*device, guest, path);
         }
-        for (const auto path : {Path::Runtime, Path::Specialized, Path::Registration}) {
+        for (const auto path : {Path::Runtime, Path::ConstantWord3, Path::Specialized, Path::Registration}) {
             Stores(*device, guest, path, StoreRows);
             D16StoreForms(*device, guest, path);
         }
