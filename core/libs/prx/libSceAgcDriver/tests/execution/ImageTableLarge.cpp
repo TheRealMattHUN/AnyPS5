@@ -419,6 +419,47 @@ void PendingMoveRun(AgcDriver::VulkanDevice& device, bool skip) {
     AgcDriver::Graphics::RuntimeSwitches::Assign(RuntimeSwitch::NoPendingRangeProof, false);
 }
 
+float* RewatchTexels = nullptr;
+std::uint64_t RewatchBegin = 0;
+
+void WriteAndRewatch() {
+    std::fill(RewatchTexels, RewatchTexels + Width * Height, 0.875f);
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> block{{{RewatchBegin, RewatchBegin + PageBytes}}};
+    AgcDriver::GuestMemory::Rewatch(block);
+}
+
+void RewatchRun(AgcDriver::VulkanDevice& device) {
+    if (!AgcDriver::GuestMemory::RewatchSupported()) {
+        std::puts("image table large: memory never returns to the write watch here, the rewatched case is skipped");
+        return;
+    }
+    AgcDriver::Graphics::RuntimeSwitches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoParallelTableCompare, false);
+    AgcDriver::Graphics::RuntimeSwitches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoTableCompareSkip, true);
+    constexpr std::uint32_t record = 400;
+    const GuestBlock block(true, 2u * PageBytes / TextureBytes);
+    SetUpTable(device, block);
+    RewatchBegin = AddressOf(block.Texels(0));
+    RewatchTexels = block.Texels(0) + (PageBytes - TextureBytes / 2u) / sizeof(float);
+    std::fill(RewatchTexels, RewatchTexels + Width * Height, 0.125f);
+    const auto image = Image(RewatchTexels);
+    std::copy(image.begin(), image.end(), block.Table() + static_cast<std::size_t>(record) * (Stride / 4u) + 4);
+    const auto result = Compile(device, block);
+    AgcDriver::GuestMemory::Unwatch(RewatchBegin, PageBytes);
+    Require(!AgcDriver::GuestMemory::Watched(AddressOf(RewatchTexels), TextureBytes) && AgcDriver::GuestMemory::UntrackedHint(AddressOf(RewatchTexels), TextureBytes) == 0, "image table large: rewatch: the texture over a watched and an unwatched block is watched or has an untracked hint");
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Sample(device, result, record, RewatchTexels, "rewatch: the first dispatch over the table");
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto quiet = Sample(device, result, 11, block.Texels(11), "rewatch: the next epoch's dispatch");
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    AgcDriver::Graphics::SetPrecompareHookForTest(&WriteAndRewatch);
+    const auto rewatched = Sample(device, result, 13, block.Texels(13), "rewatch: a CPU write and a return to the write watch between the compare ahead and the lookups");
+    AgcDriver::Graphics::SetPrecompareHookForTest(nullptr);
+    Require(AgcDriver::GuestMemory::Watched(AddressOf(RewatchTexels), TextureBytes), "image table large: rewatch: the texture did not return to the write watch");
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Sample(device, result, record, RewatchTexels, "rewatch: the written texture in the next epoch");
+    Require(quiet.used != 0u && rewatched.used + 1u == quiet.used, "image table large: rewatch: the lookups did not drop exactly the rewatched texture's compare");
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -440,6 +481,7 @@ int main(int argc, char** argv) {
         RunMixed(*device, false);
         PendingMoveRun(*device, false);
         PendingMoveRun(*device, true);
+        RewatchRun(*device);
         AgcDriver::Graphics::RuntimeSwitches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoParallelTableCompare, false);
         AgcDriver::Graphics::RuntimeSwitches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoTableCompareSkip, false);
         std::puts("image table large tests passed");
