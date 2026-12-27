@@ -1217,10 +1217,6 @@ void FrameRecorder::SetStartIdleWaitForTest(std::function<bool()> wait) {
     startIdleWaitForTest = std::move(wait);
 }
 
-void FrameRecorder::SetAdmissionWaitForTest(std::function<void()> wait) {
-    admissionWaitForTest = std::move(wait);
-}
-
 bool FrameRecorder::NotingGpuStoresForTest() {
     return notingGpuStores.load(std::memory_order_relaxed);
 }
@@ -1260,7 +1256,6 @@ void FrameRecorder::start(std::unique_lock<std::mutex>& lock) {
                 recorder.admissionsChanged.notify_all();
             }
         } admissionHold{*this};
-        if (admissionWaitForTest) admissionWaitForTest();
         admissionsChanged.wait_until(lock, deadline, [&] { return unrecordedAccepts == 0; });
     }
     if (const auto accepting = unrecordedAccepts; accepting != 0) {
@@ -1299,8 +1294,7 @@ void FrameRecorder::start(std::unique_lock<std::mutex>& lock) {
     const GuestClockHold clock;
     const auto commandOrdinal = ordinal;
     const auto reportedTailFlips = rewindTailFlips;
-    const auto discardStart = [&] {
-        writer.reset();
+    const auto resetStart = [&] {
         GuestMemory::SetOwnStoreCompare(false);
         GuestMemory::SetLeftWatchCompare(false);
         endGpuStores();
@@ -1312,14 +1306,18 @@ void FrameRecorder::start(std::unique_lock<std::mutex>& lock) {
         ordinal = commandOrdinal;
         rewindTailFlips = reportedTailFlips;
     };
+    const auto discardStart = [&] {
+        writer.reset();
+        resetStart();
+    };
     struct StartRollback {
-        const decltype(discardStart)& discard;
+        const decltype(resetStart)& reset;
         const int exceptions = std::uncaught_exceptions();
         bool published = false;
         ~StartRollback() {
-            if (!published && std::uncaught_exceptions() > exceptions) discard();
+            if (!published && std::uncaught_exceptions() > exceptions) reset();
         }
-    } rollback{discardStart};
+    } rollback{resetStart};
     finishedBeforeStart = std::move(finished);
     inFlightAtStart = parked.size();
     rewindTailFlips = std::max(rewindTailFlips, driver.RewindTailFlips());

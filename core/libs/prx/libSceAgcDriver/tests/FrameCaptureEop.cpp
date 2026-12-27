@@ -839,6 +839,9 @@ void testRecorderBeforeFirstSubmission(const std::string& mode) {
         }
         check(failed && !accepted, "a capture startup whose snapshot could not be written was accepted");
         check(!AgcDriver::FrameRecorder::NotingGpuStoresForTest(), "failed capture startup left GPU-store tracking enabled");
+        std::filesystem::remove_all(directory);
+        recorder->FrameBoundary();
+        check(!std::filesystem::exists(directory), "a capture that failed while starting was started again at the next frame boundary");
         return;
     }
     if (mode == "before_prior") {
