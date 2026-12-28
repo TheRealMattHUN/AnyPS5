@@ -19,6 +19,7 @@
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
+#include "prx/libkernel/Time/include/Time.hpp"
 #include "ShaderCacheDirectory.hpp"
 #include "BindlessImageAbi.hpp"
 #include "ShaderDiskCache.hpp"
@@ -1816,6 +1817,66 @@ int main(int argc, char** argv) {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
             BackgroundCreateFallback(*device);
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--pipeline-clock") {
+            const auto before = KernelGuestClockPausedNanos_nid_no_patch();
+            const auto device = OpenVulkanTestDevice();
+            if (!device) return VulkanTestSkipped;
+            Require(KernelGuestClockPauseEnabled_nid_no_patch(), "the test needs pipeline clock holds enabled");
+            Require(KernelGuestClockPausedNanos_nid_no_patch() == before, "opening a device paused guest time during probes");
+            Block output(BlockBytes);
+            std::memset(output.data, NarrowConstantStoreFixture::Fill, output.bytes);
+            const auto code = ComputeCode(0);
+            const auto words = AddressWords(output);
+            const auto address = reinterpret_cast<std::uintptr_t>(code.data());
+            AgcDriver::DriverDetail::ShaderSnapshot snapshot{address, 0, 0, {code.begin(), code.end()}, {}};
+            const std::span<const std::uint32_t> snapshotCode(snapshot.code);
+            const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{address, std::as_bytes(snapshotCode)}}};
+            const ShaderRecompiler::ShaderComputeStageInfo compute{{NarrowConstantStoreFixture::Threads, 1, 1}, 0, {false, false, false}, false, 1, {}};
+            const ShaderRecompiler::RecompileRequest request{
+                {ShaderStage::Compute, address, snapshotCode, 0, {}},
+                {32, 0, words, compute, std::nullopt, std::nullopt, memory},
+                device->Target(), {0, 0, 0, 128}, std::nullopt, false,
+            };
+            AgcDriver::DriverDetail::InvocationFor(snapshot, 0, request, false, nullptr, true);
+            const auto afterPreparation = KernelGuestClockPausedNanos_nid_no_patch();
+            Require(afterPreparation > before, "first-use shader preparation missed its guest clock hold");
+            AgcDriver::DriverDetail::InvocationFor(snapshot, 0, request, false, nullptr, true);
+            Require(KernelGuestClockPausedNanos_nid_no_patch() == afterPreparation, "a prepared shader hit paused guest time");
+            snapshot.prepared->deferredAbis.emplace_back();
+            AgcDriver::DriverDetail::InvocationFor(snapshot, 0, request, false, nullptr, true);
+            const auto afterDeferred = KernelGuestClockPausedNanos_nid_no_patch();
+            Require(snapshot.prepared->deferredAbis.empty() && afterDeferred > afterPreparation, "deferred ABI processing missed its guest clock hold");
+            const auto settleOnceDemanded = [](AgcDriver::DriverDetail::PreparedShaders& prepared) {
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                while (!prepared.demanded.load() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                {
+                    std::lock_guard lock(prepared.mutex);
+                    prepared.pending = false;
+                }
+                prepared.settled.notify_all();
+            };
+            snapshot.prepared->pending = true;
+            std::thread settling([&] { settleOnceDemanded(*snapshot.prepared); });
+            AgcDriver::DriverDetail::InvocationFor(snapshot, 0, request, false, nullptr, true);
+            settling.join();
+            const auto afterAwaited = KernelGuestClockPausedNanos_nid_no_patch();
+            Require(afterAwaited > afterDeferred, "a dispatch waiting for the preparation queued at registration missed its guest clock hold");
+            const auto referenced = std::make_shared<AgcDriver::DriverDetail::ShaderSnapshot>(AgcDriver::DriverDetail::ShaderSnapshot{address, 0, 0, {code.begin(), code.end()}, {}});
+            referenced->prepared->pending = true;
+            AgcDriver::DriverDetail::ShaderRegistry registry;
+            registry[address].push_back(referenced);
+            AgcDriver::DriverDetail::SubmitRegistrationPreparation([referenced, settleOnceDemanded] { settleOnceDemanded(*referenced->prepared); }, referenced->prepared.get());
+            const std::array<std::uint64_t, 1> referencedAddresses{address};
+            AgcDriver::DriverDetail::AwaitReferencedPreparations(registry, referencedAddresses, true);
+            const auto afterReferenced = KernelGuestClockPausedNanos_nid_no_patch();
+            Require(afterReferenced > afterAwaited, "a queue waiting for a compute shader its commands reference missed its guest clock hold");
+            const auto shader = CompileCompute(*device, code, words, 32);
+            device->Dispatch(shader, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+            device->WaitIdle();
+            Require(KernelGuestClockPausedNanos_nid_no_patch() > afterReferenced, "the first queue pipeline missed its guest clock hold");
+            ExpectConstantStore(output, "pipeline clock test");
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--shared-start-peer") {
