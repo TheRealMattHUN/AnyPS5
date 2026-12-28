@@ -3,6 +3,9 @@
 
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineLibrary.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineSpecialization.hpp"
+#include <array>
+#include <functional>
 #include <set>
 
 namespace AgcDriver::Graphics {
@@ -148,6 +151,13 @@ enum class PipelineStoreDisposition { Created, Resident, Full, Private };
 std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& state, const VertexInputLayout& vertexInput, const PipelineSetLayouts& resources, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, bool* created = nullptr, std::uint64_t* storeHash = nullptr, PipelineStoreDisposition* disposition = nullptr);
 std::shared_ptr<Pipeline> PrebuildCachedPipeline(const Context& context, const State& state, const VertexInputLayout& vertexInput, const PipelineSetLayouts& resources, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout);
 bool DefersPipelineBuild(std::span<const CompiledShader> shaders);
+struct GraphicsStageCreateInfos {
+    std::vector<PipelineSpecialization> specializations;
+    std::vector<VkPipelineShaderStageCreateInfo> stages;
+    std::vector<std::size_t> shaders;
+};
+GraphicsStageCreateInfos GraphicsStageInfos(const Context& context, const State& state, std::span<const CompiledShader> shaders);
+std::string TracedGraphicsStages(const Context& context, const State& state, std::span<const CompiledShader> shaders);
 bool DefersDrawPipelineBuild(const Context& context, const State& state, std::span<const CompiledShader> shaders);
 std::shared_ptr<Pipeline> ResidentPipelineOrDeferredBuild(const Context& context, const State& state, const VertexInputLayout& vertexInput, const PipelineSetLayouts& resources, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout, std::uint64_t* storeHash);
 std::shared_ptr<Pipeline> TouchCachedPipeline(const Context& context, std::uint64_t hash, const std::weak_ptr<Pipeline>& expected);
@@ -161,6 +171,30 @@ struct PipelineStoreCounters {
     std::uint64_t bound = 0;
 };
 PipelineStoreCounters PipelineStoreTotals();
+enum class HandoverRefusal : std::size_t { Unready, TessellationGeometry, MeshLayerWindows, StencilReplay, EarlyTestsSampleMask, ProxiedFormat, DeferredBuild, Unkeyed, Unpredictable, Retired, Count };
+struct HandoverPipelineCounters {
+    std::uint64_t requested = 0;
+    std::uint64_t resident = 0;
+    std::uint64_t inFlight = 0;
+    std::uint64_t saturated = 0;
+    std::uint64_t prebuilt = 0;
+    std::uint64_t dropped = 0;
+    std::uint64_t memoryRefused = 0;
+    std::uint64_t failed = 0;
+    std::uint64_t joined = 0;
+    std::uint64_t joinFailed = 0;
+    std::uint64_t takenOver = 0;
+    std::uint64_t createdAtUse = 0;
+    std::uint64_t createdLocked = 0;
+    std::uint64_t constructed = 0;
+    std::uint64_t constructedForRequests = 0;
+    std::array<std::uint64_t, static_cast<std::size_t>(HandoverRefusal::Count)> refused{};
+};
+HandoverPipelineCounters HandoverPipelineTotals();
+void NoteHandoverRefusal(HandoverRefusal reason);
+void RetireHandoverRequests(const Context& context);
+void SetHandoverRunningHookForTest(void (*hook)());
+bool RequestCachedPipeline(const Context& context, const State& state, const VertexInputLayout& vertexInput, const PipelineSetLayouts& resources, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout, const std::function<bool(std::function<void()>)>& submit);
 // Whether the store may still raise its bound (not fixed by APS5_PIPELINE_STORE_ENTRIES, below 4096).
 bool PipelineStoreCanGrow();
 // The pipeline store's key of a configuration (empty when the configuration gets a private pipeline).
@@ -175,6 +209,7 @@ struct DescribedSetLayouts {
 DescribedSetLayouts DescribeSetLayouts(const Context& context, std::span<const CompiledShader> shaders);
 ShaderRecompiler::PipelineIdentity DescribedPipelineIdentity(const ShaderRecompiler::RecompileResult& shader);
 bool SplitsSets(const Context& context, std::span<const CompiledShader> shaders);
+bool DrawDescriptorsFit(const Context& context, std::span<const CompiledShader> shaders, std::uint32_t colorAttachments);
 // Destroys the cached pipelines of a device; to be called before the device goes away. Without it,
 // entries of a gone device are recognised by their buffer pool (made and reset with the device, so
 // it tells device instances apart when the loader reuses a VkDevice handle) and forgotten unused.
