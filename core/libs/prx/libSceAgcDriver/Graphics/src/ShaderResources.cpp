@@ -697,6 +697,8 @@ std::uint64_t NextTextureSerial() {
 
 constexpr std::size_t ParallelTableMinimumEntries = 256;
 constexpr std::uint64_t ParallelTableMinimumBytes = 1ull << 20u;
+constexpr std::size_t ReresolveMinimumEntries = 2;
+constexpr std::uint64_t ReresolveMinimumBytes = 2ull << 20u;
 
 struct PrecomparedLookups {
     std::uint64_t pendingSerial = 0;
@@ -774,7 +776,9 @@ struct PrecompareCandidate {
     std::uint64_t bytes;
 };
 
-void PrecompareLookups(std::span<const PrecompareCandidate> candidates) {
+std::array<std::uint64_t, 4> untrackedKey(std::uint64_t address, std::size_t bytes);
+
+void PrecompareLookups(std::span<const PrecompareCandidate> candidates, std::size_t minimumEntries = ParallelTableMinimumEntries, std::uint64_t minimumBytes = ParallelTableMinimumBytes) {
     const std::uint64_t pendingSerial = StorageTexture::PendingSerial();
     struct Job {
         std::uint64_t serial;
@@ -782,6 +786,8 @@ void PrecompareLookups(std::span<const PrecompareCandidate> candidates) {
         std::size_t bytes;
         const std::vector<std::uint64_t>* digests;
         const std::vector<std::byte>* snapshot;
+        std::array<std::uint64_t, 4>* untracked;
+        std::array<std::uint64_t, 4> key;
     };
     std::vector<PrecompareCandidate> unstale;
     if (DepthPlanesStale()) {
@@ -805,7 +811,7 @@ void PrecompareLookups(std::span<const PrecompareCandidate> candidates) {
     for (const auto& candidate : candidates) {
         const auto found = findTexture(cache, candidate.key);
         if (found == cache.entries.end()) continue;
-        const auto& entry = *found;
+        auto& entry = *found;
         if (entry.source != nullptr || entry.slabs.has_value() || entry.serial == 0 || entry.generation != 0 || entry.keys != DccKeys::Uncompressed || entry.address != candidate.address || entry.surfaceBytes > candidate.bytes) continue;
         const auto bytes = static_cast<std::size_t>(entry.surfaceBytes);
         const auto& digests = entry.digestMemo.Digests();
@@ -817,10 +823,18 @@ void PrecompareLookups(std::span<const PrecompareCandidate> candidates) {
             if (StorageTexture::AnyPendingOverlaps(range)) continue;
         }
         if (!seen.insert(entry.serial).second) continue;
-        jobs.push_back({entry.serial, candidate.address, bytes, digested ? &digests : nullptr, digested ? nullptr : &entry.bytes});
+        jobs.push_back({entry.serial, candidate.address, bytes, digested ? &digests : nullptr, digested ? nullptr : &entry.bytes, &entry.untracked, {}});
         total += bytes;
     }
-    if (jobs.size() < ParallelTableMinimumEntries || total < ParallelTableMinimumBytes) return;
+    if (jobs.size() < minimumEntries || total < minimumBytes) return;
+    auto& precompared = Precompared();
+    precompared.pendingSerial = pendingSerial;
+    for (auto& job : jobs) {
+        job.key = untrackedKey(job.address, job.bytes);
+        if (job.key[0] != 0 && job.key == *job.untracked) precompared.equal[job.serial] = true;
+    }
+    std::erase_if(jobs, [&](const Job& job) { return precompared.equal.contains(job.serial); });
+    if (jobs.empty()) return;
     std::vector<std::uint8_t> equal(jobs.size(), 2u);
     const std::function<void(std::size_t)> compare = [&](std::size_t index) {
         const auto& job = jobs[index];
@@ -832,10 +846,9 @@ void PrecompareLookups(std::span<const PrecompareCandidate> candidates) {
         }
     };
     if (!ParallelRun(jobs.size(), compare)) return;
-    auto& precompared = Precompared();
-    precompared.pendingSerial = pendingSerial;
     for (std::size_t index = 0; index < jobs.size(); ++index) {
         if (equal[index] != 2u) precompared.equal[jobs[index].serial] = equal[index] == 1u;
+        if (equal[index] == 1u && jobs[index].key[0] != 0) *jobs[index].untracked = jobs[index].key;
     }
     TextureCounts().precompared.fetch_add(jobs.size(), std::memory_order_relaxed);
     if (const auto hook = precompareHookForTest.load(std::memory_order_acquire)) hook();
@@ -6311,6 +6324,23 @@ bool ShaderResources::reresolveElements(const std::vector<std::size_t>& elements
     }
     lookupLog().clear();
     BuildLookups lookups;
+    const PrecompareScope precompareScope;
+    if (elements.size() >= ReresolveMinimumEntries && !RuntimeSwitches::Set(RuntimeSwitch::NoParallelTableCompare) && !RuntimeSwitches::Set(RuntimeSwitch::NoReresolveCompareAhead)) {
+        std::vector<PrecompareCandidate> candidates;
+        candidates.reserve(elements.size());
+        for (const auto i : elements) {
+            if (i >= indexElements.size() || i >= textures.size() || !indexElements[i].known) continue;
+            const auto& element = indexElements[i];
+            try {
+                std::array<std::uint32_t, 8> narrowed{};
+                const auto words = firstLayerWords(std::span<const std::uint32_t>(element.words.data(), element.count), element.shape, narrowed, false);
+                const auto resource = DecodeTextureResource(words);
+                candidates.push_back({MakeTextureKey(context.device, words, ViewComponents(resource), element.depthCompare, element.table && TableEntryTakesViewClamp(context, resource)), resource.baseAddress, SurfaceGuestBytes(resource)});
+            } catch (const std::runtime_error&) {
+            }
+        }
+        PrecompareLookups(candidates, ReresolveMinimumEntries, ReresolveMinimumBytes);
+    }
     std::vector<std::pair<std::size_t, std::shared_ptr<Texture>>> replaced;
     for (const auto i : elements) {
         if (i >= indexElements.size() || i >= textures.size() || !indexElements[i].known) return false;
@@ -6738,6 +6768,23 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
         };
         const auto skipped = [&](std::size_t index) { return partial && index < textures.size() && !textures[index]->RefreshedPerUse(); };
         BuildLookups lookups;
+        const auto precompareTable = [&](const ShaderRecompiler::DescriptorBinding& images, const auto& wanted) {
+            if (RuntimeSwitches::Set(RuntimeSwitch::NoParallelTableCompare) || RuntimeSwitches::Set(RuntimeSwitch::NoReresolveCompareAhead) || images.count < ParallelTableMinimumEntries) return;
+            std::vector<PrecompareCandidate> candidates;
+            candidates.reserve(images.count);
+            for (std::uint32_t element = 0; element < images.count; ++element) {
+                if (!wanted(element)) continue;
+                try {
+                    const auto raw = std::span<const std::uint32_t>(images.guestDescriptor).subspan(static_cast<std::size_t>(element) * 8u, 8u);
+                    std::array<std::uint32_t, 8> narrowed{};
+                    const auto words = firstLayerWords(raw, images.imageShapes.at(element), narrowed, false);
+                    const auto resource = DecodeTextureResource(words);
+                    candidates.push_back({MakeTextureKey(context.device, words, ViewComponents(resource), images.imageDepthCompare.at(element), TableEntryTakesViewClamp(context, resource)), resource.baseAddress, SurfaceGuestBytes(resource)});
+                } catch (const std::runtime_error&) {
+                }
+            }
+            PrecompareLookups(candidates);
+        };
         std::size_t textureIndex = 0;
         std::size_t storageIndex = 0;
         for (const auto& shader : shaders) {
@@ -6807,6 +6854,7 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
         };
         for (const auto& table : tableStages) {
             if (table.elementTextures.empty()) continue;
+            const PrecompareScope precompareScope;
             const auto* images = tableImages(shaders, table.stage);
             if (images == nullptr || images->count != table.elementTextures.size()) return miss("image table of another size at texture", textureIndex);
             if (!table.representatives.empty() && table.representatives != variantRepresentatives(context, *images, table.elementBase, context.imageTableCapacity)) return miss("image table variants at texture", textureIndex);
@@ -6814,6 +6862,10 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
             if (auto reused = partial ? nullptr : TakeReusedTable(context.device, *images, GuestMemory::ThreadCollectEpoch()); reused != nullptr && TableCurrent(*reused) && CachedTableTextures(*reused, cached)) {
                 if (reused->representatives != table.representatives) return false;
                 logTableLookups(*reused, cached);
+                precompareTable(*images, [&](std::uint32_t element) {
+                    const auto& entry = reused->elements[element];
+                    return entry.live && !entry.rejected && !entry.substitute && !entry.partner && table.elementTextures[element] != std::numeric_limits<std::size_t>::max();
+                });
                 auto next = cached.begin();
                 bool same = true;
                 for (std::uint32_t position = 0; same && position < images->count; ++position) {
@@ -6861,6 +6913,10 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
                     if (partners[element] != NoRepresentative) order.push_back(element);
                 }
             }
+            precompareTable(*images, [&](std::uint32_t element) {
+                const auto index = table.elementTextures[element];
+                return index != std::numeric_limits<std::size_t>::max() && !skipped(index) && (table.representatives.empty() || table.representatives[element] == NoRepresentative) && (partners.empty() || partners[element] == NoRepresentative);
+            });
             for (std::uint32_t position = 0; position < images->count; ++position) {
                 const auto element = order.empty() ? position : order[position];
                 if (table.elementTextures[element] == std::numeric_limits<std::size_t>::max()) continue;
@@ -9401,7 +9457,7 @@ void ShaderResources::resolveImageTables() {
                     const auto decoded = decodeEntry(element, words);
                     if (!decoded.rejected.empty()) continue;
                     const auto sampled = prepareSampled(element, words, decoded);
-                    candidates.push_back({MakeTextureKey(context.device, sampled.words, sampled.components, sampled.depthCompare), sampled.resource.baseAddress, sampled.guestBytes});
+                    candidates.push_back({MakeTextureKey(context.device, sampled.words, sampled.components, sampled.depthCompare, TableEntryTakesViewClamp(context, sampled.resource)), sampled.resource.baseAddress, sampled.guestBytes});
                 } catch (const std::runtime_error&) {
                 }
             }
@@ -9719,7 +9775,7 @@ void ShaderResources::resolveImageTables() {
                     fresh.ranges.emplace_back(sampled.resource.baseAddress, sampled.resource.baseAddress + checkedBytes);
                     fresh.shareable &= ownAddress;
                 } else if (compareSkip && looked != nullptr && !looked->clamped && looked->object == texture.get() && looked->source == nullptr && looked->generation == 0 && looked->keys == DccKeys::Uncompressed && !looked->depth && looked->committed.empty() && sampled.resource.dccAddress == 0 && looked->bytes != 0 && looked->resource.baseAddress == sampled.resource.baseAddress) {
-                    ReusedTableElement compared{MakeTextureKey(context.device, sampled.words, sampled.components, sampled.depthCompare), texture, sampled.resource, looked->bytes, firstLayer, false, {}, true};
+                    ReusedTableElement compared{MakeTextureKey(context.device, sampled.words, sampled.components, sampled.depthCompare, TableEntryTakesViewClamp(context, sampled.resource)), texture, sampled.resource, looked->bytes, firstLayer, false, {}, true};
                     compared.compared = true;
                     record(element) = std::move(compared);
                     liveEntry = true;

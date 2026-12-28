@@ -177,15 +177,15 @@ void Fill(const GuestBlock& block, std::uint32_t texture, float bias) {
     for (std::uint32_t texel = 0; texel < Width * Height; ++texel) block.Texels(texture)[texel] = bias + static_cast<float>(texture) * 100.0f + static_cast<float>(texel);
 }
 
-ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, const GuestBlock& block, std::span<const std::uint32_t> code = TableCode) {
-    const auto srtAddress = AddressOf(Srt.data());
+ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, const GuestBlock& block, std::uint32_t* srt = Srt.data(), const std::uint32_t* keys = Keys.data(), std::span<const std::uint32_t> code = TableCode) {
+    const auto srtAddress = AddressOf(srt);
     const std::array<std::uint32_t, 2> userData{static_cast<std::uint32_t>(srtAddress), static_cast<std::uint32_t>(srtAddress >> 32u)};
     const std::span<const std::uint32_t> table(block.Table(), static_cast<std::size_t>(Records) * Stride / 4u);
     const std::array<ShaderRecompiler::MemoryRegion, 4> memory{{
         {AddressOf(code.data()), std::as_bytes(code)},
-        {srtAddress, std::as_bytes(std::span(Srt))},
+        {srtAddress, std::as_bytes(std::span(srt, Srt.size()))},
         {AddressOf(table.data()), std::as_bytes(table)},
-        {AddressOf(Keys.data()), std::as_bytes(std::span(Keys.data(), Records))},
+        {AddressOf(keys), std::as_bytes(std::span(keys, Records))},
     }};
     const ShaderRecompiler::ShaderComputeStageInfo compute{{Lanes, 1, 1}, 0u, {true, false, false}, false, 1};
     const ShaderRecompiler::RecompileRequest request{
@@ -234,6 +234,167 @@ Step Sample(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileRe
     return {after.precompared - before.precompared, after.precompareUsed - before.precompareUsed, after.lookupsSkipped - before.lookupsSkipped};
 }
 
+ShaderRecompiler::RecompileResult CompileForProofs(AgcDriver::VulkanDevice& device, const GuestBlock& block, const GuestBlock& buffers) {
+    auto* srt = buffers.Table();
+    auto* output = srt + 64u;
+    auto* keys = srt + 1024u;
+    std::fill(srt, srt + 64u, 0u);
+    for (std::uint32_t record = 0; record < Records; ++record) keys[record] = record;
+    const auto tableView = Buffer(block.Table(), Records * Stride);
+    const auto keyView = Buffer(keys, Records * static_cast<std::uint32_t>(sizeof(std::uint32_t)));
+    const auto outputView = Buffer(output, static_cast<std::uint32_t>(sizeof(Output)));
+    std::copy(tableView.begin(), tableView.end(), srt);
+    std::copy(keyView.begin(), keyView.end(), srt + 4);
+    std::copy(outputView.begin(), outputView.end(), srt + 8);
+    return Compile(device, block, srt, keys);
+}
+
+std::array<std::uint64_t, 3> CompareLevels(const AgcDriver::Graphics::Context& context, ShaderRecompiler::RecompileResult result, std::uint32_t minLod) {
+    using AgcDriver::Graphics::ShaderResources;
+    const auto table = std::find_if(result.bindings.begin(), result.bindings.end(), [](const ShaderRecompiler::DescriptorBinding& binding) { return binding.role == ShaderRecompiler::DescriptorRole::ImageTable; });
+    for (std::size_t element = 0; element < Records; ++element) {
+        auto* words = table->guestDescriptor.data() + element * 8u;
+        words[1] = (words[1] & ~(0xfffu << 8u)) | (minLod << 8u);
+        words[3] = (words[3] & ~(0xfu << 16u)) | (1u << 16u);
+        words[5] = (words[5] & ~(0xfu << 4u)) | (1u << 4u);
+    }
+    const AgcDriver::Graphics::CompiledShader shader{ShaderStage::Compute, &result, 0};
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto used = [](const auto& step) {
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        const auto before = AgcDriver::Graphics::ImageTableReuses().precompareUsed;
+        step();
+        return AgcDriver::Graphics::ImageTableReuses().precompareUsed - before;
+    };
+    std::shared_ptr<ShaderResources> resources;
+    const auto build = [&] { resources = std::make_shared<ShaderResources>(context, shader); };
+    used(build);
+    const auto built = used(build);
+    const auto before = AgcDriver::Graphics::ImageTableReuses().lookupsSkipped;
+    const auto reused = std::make_shared<ShaderResources>(context, shader);
+    const auto skipped = AgcDriver::Graphics::ImageTableReuses().lookupsSkipped - before;
+    const auto proved = used([&] { Require(resources->Reusable() && resources->Revalidate(shader), "image table large: a table of two-level textures was not proved current"); });
+    return {built, proved, skipped};
+}
+
+void CompareClamped(const AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileResult& result) {
+    auto lane = device.graphicsContext();
+    if (!lane.imageViewMinLod && !lane.imageViewMinLodExtension) {
+        std::puts("image table large: the device has no VK_EXT_image_view_min_lod, the clamped entries are skipped");
+        return;
+    }
+    lane.imageViewMinLod = false;
+    lane.imageViewMinLodExtension = true;
+    lane.shaderImageMinLod = true;
+    const auto plain = CompareLevels(lane, result, 0u);
+    const auto clamped = CompareLevels(lane, result, 0x80u);
+    std::printf("image table large: compares used by a build and a proof: %llu and %llu, with a minimum LOD %llu and %llu; lookups a reused table skipped: %llu, with a minimum LOD %llu\n", static_cast<unsigned long long>(plain[0]), static_cast<unsigned long long>(plain[1]), static_cast<unsigned long long>(clamped[0]), static_cast<unsigned long long>(clamped[1]), static_cast<unsigned long long>(plain[2]), static_cast<unsigned long long>(clamped[2]));
+    Require(plain[0] != 0u && plain[1] != 0u && plain[2] != 0u, "image table large: a table of two-level textures did not use its compares");
+    Require(clamped == plain, "image table large: entries with a minimum LOD clamp did not use their compares");
+}
+
+void Prove(AgcDriver::VulkanDevice& device, const GuestBlock& block, bool parallel, bool loose, bool clamped, std::uint32_t written) {
+    const GuestBlock buffers(false);
+    const auto result = CompileForProofs(device, block, buffers);
+    const AgcDriver::Graphics::CompiledShader shader{ShaderStage::Compute, &result, 0};
+    for (const bool ahead : {true, false}) {
+        AgcDriver::Graphics::RuntimeSwitches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoReresolveCompareAhead, !ahead);
+        const std::string what = std::string(ahead ? "a proof that compares ahead" : "a proof with the compare ahead off");
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        const auto resources = std::make_shared<AgcDriver::Graphics::ShaderResources>(device.graphicsContext(), shader);
+        Require(resources->Reusable(), "image table large: the build for " + what + " is not reusable");
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        const auto before = AgcDriver::Graphics::ImageTableReuses();
+        const auto start = std::chrono::steady_clock::now();
+        Require(resources->Revalidate(shader), "image table large: " + what + " did not prove an unchanged table current");
+        const auto milliseconds = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        const auto after = AgcDriver::Graphics::ImageTableReuses();
+        const auto compared = after.precompared - before.precompared;
+        const auto used = after.precompareUsed - before.precompareUsed;
+        std::printf("image table large: %s: %.1f ms, %llu compared ahead, %llu used\n", what.c_str(), milliseconds, static_cast<unsigned long long>(compared), static_cast<unsigned long long>(used));
+        if (!parallel || !ahead) Require(compared == 0u && used == 0u, "image table large: " + what + " compared ahead with the switch off");
+        else if (loose) Require(compared != 0u && used != 0u, "image table large: " + what + " over unwatched memory did not compare its entries ahead and use the results");
+        Fill(block, written, ahead ? 0.375f : 0.125f);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        Require(!resources->Revalidate(shader), "image table large: " + what + " kept a table with a texture the CPU wrote");
+    }
+    AgcDriver::Graphics::RuntimeSwitches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoReresolveCompareAhead, false);
+    if (clamped) CompareClamped(device, result);
+}
+
+void ProveHinted(AgcDriver::VulkanDevice& device) {
+    using AgcDriver::Graphics::ShaderResources;
+    const GuestBlock block(false);
+    const GuestBlock buffers(false);
+    for (std::uint32_t texture = 0; texture < Records; ++texture) {
+        Fill(block, texture, 0.25f);
+        SetRecord(block, texture, texture);
+    }
+    const auto result = CompileForProofs(device, block, buffers);
+    const AgcDriver::Graphics::CompiledShader shader{ShaderStage::Compute, &result, 0};
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto address = AddressOf(block.Texels(0));
+    const auto bytes = RoundUp(static_cast<std::size_t>(Records + Spare) * TextureBytes);
+    AgcDriver::GuestMemory::Unwatch(address, bytes);
+    if (AgcDriver::GuestMemory::UntrackedHint(address, bytes) == 0) {
+#ifdef _WIN32
+        Require(false, "image table large: textures that left the write watch have no untracked hint");
+#endif
+        std::puts("image table large: memory outside the write watch has no untracked hint here, the hinted case is skipped");
+        return;
+    }
+    const auto measure = [](const std::string& what, const auto& step) {
+        const auto before = AgcDriver::Graphics::ImageTableReuses();
+        step();
+        const auto after = AgcDriver::Graphics::ImageTableReuses();
+        const auto compared = after.precompared - before.precompared;
+        const auto used = after.precompareUsed - before.precompareUsed;
+        const auto skipped = after.lookupsSkipped - before.lookupsSkipped;
+        std::printf("image table large: hinted textures, %s: %llu compared ahead, %llu used, %llu lookups skipped\n", what.c_str(), static_cast<unsigned long long>(compared), static_cast<unsigned long long>(used), static_cast<unsigned long long>(skipped));
+        return Step{compared, used, skipped};
+    };
+    const auto expectNone = [&](const std::string& what, const auto& step) {
+        const auto measured = measure(what, step);
+        Require(measured.compared == 0u && measured.used == 0u, "image table large: " + what + " compared textures ahead whose untracked hint did not change");
+    };
+    std::shared_ptr<ShaderResources> resources;
+    const auto build = [&] { resources = std::make_shared<ShaderResources>(device.graphicsContext(), shader); };
+    const auto prove = [&] { return resources->Revalidate(shader); };
+    expectNone("the first build", build);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    measure("a build in the next epoch", build);
+    Require(resources->Reusable(), "image table large: the build over hinted textures is not reusable");
+    for (const char* what : {"a proof of the unchanged table", "a second proof of the unchanged table"}) {
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        expectNone(what, [&] { Require(prove(), std::string("image table large: ") + what + " failed over hinted textures"); });
+    }
+    for (std::uint32_t texture = 0; texture < Records; ++texture) Fill(block, texture, 0.25f);
+    const auto proveAgain = [&](const char* what) {
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        return measure(what, [&] { Require(prove(), std::string("image table large: ") + what + " failed over hinted textures"); });
+    };
+    Require(proveAgain("a proof after the CPU stored the same bytes").compared == Records, "image table large: a proof did not compare the hinted textures the CPU stored to ahead");
+    proveAgain("the proof after that");
+    Require(proveAgain("the second proof after that").compared == 0u, "image table large: hinted textures were compared again after a compare found them unchanged");
+    Fill(block, 51, 0.375f);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    measure("a proof after a CPU write", [&] { Require(!prove(), "image table large: a proof kept a hinted texture the CPU wrote"); });
+
+    for (int epoch = 0; epoch < 3; ++epoch) {
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        measure("a build that settles the hints", build);
+    }
+    const auto reused = measure("the same table in the same epoch", build);
+    Require(reused.compared == 0u && reused.skipped == Records, "image table large: a reused table of unchanged hinted textures did not skip every lookup without a compare");
+    constexpr std::size_t written = 49;
+    const auto kept = resources->SampledTextures().at(written);
+    Fill(block, written, 0.5f);
+    const auto stored = measure("an entry the CPU wrote in the same epoch", build);
+    Require(stored.skipped + 1u == Records && resources->SampledTextures().at(written) != kept, "image table large: a write to a hinted texture did not leave exactly its entry of the reused table to a full lookup");
+}
+
 ShaderRecompiler::RecompileResult SetUpTable(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     for (std::uint32_t texture = 0; texture < Records + Spare; ++texture) Fill(block, texture, 0.25f);
     for (std::uint32_t texture = 0; texture < Records; ++texture) {
@@ -247,6 +408,44 @@ ShaderRecompiler::RecompileResult SetUpTable(AgcDriver::VulkanDevice& device, co
     const auto output = Buffer(Output.data(), static_cast<std::uint32_t>(sizeof(Output)));
     std::copy(output.begin(), output.end(), Srt.begin() + 8);
     return Compile(device, block);
+}
+
+void ProveIndexed(AgcDriver::VulkanDevice& device) {
+    using AgcDriver::Graphics::RuntimeSwitch;
+    const GuestBlock block(true);
+    const GuestBlock buffers(false);
+    Sample(device, SetUpTable(device, block), 5, block.Texels(5), "write index: the first dispatch over the table");
+    const auto result = CompileForProofs(device, block, buffers);
+    const AgcDriver::Graphics::CompiledShader shader{ShaderStage::Compute, &result, 0};
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    for (const bool ahead : {true, false}) {
+        AgcDriver::Graphics::RuntimeSwitches::Assign(RuntimeSwitch::NoReresolveCompareAhead, !ahead);
+        const std::string what = ahead ? "a write index proof that compares ahead" : "a write index proof with the compare ahead off";
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        const auto resources = std::make_shared<AgcDriver::Graphics::ShaderResources>(device.graphicsContext(), shader);
+        Require(resources->Reusable(), "image table large: the build for " + what + " is not reusable");
+        std::uint64_t accepted = 0, looked = 0, compared = 0, used = 0;
+        for (int round = 0; round < 6 && accepted == 0u; ++round) {
+            AgcDriver::GuestMemory::BumpCollectEpoch();
+            const auto index = AgcDriver::Graphics::WriteIndexOutcomesCounted();
+            const auto before = AgcDriver::Graphics::ImageTableReuses();
+            Require(resources->Revalidate(shader), "image table large: " + what + " did not prove an unchanged table current");
+            const auto after = AgcDriver::Graphics::ImageTableReuses();
+            const auto indexed = AgcDriver::Graphics::WriteIndexOutcomesCounted();
+            accepted = indexed.accepted - index.accepted;
+            looked = indexed.compared - index.compared;
+            compared = after.precompared - before.precompared;
+            used = after.precompareUsed - before.precompareUsed;
+        }
+        std::printf("image table large: %s: %llu textures looked up again, %llu compared ahead, %llu used\n", what.c_str(), static_cast<unsigned long long>(looked), static_cast<unsigned long long>(compared), static_cast<unsigned long long>(used));
+        Require(accepted == 1u && looked == Records, "image table large: " + what + " did not look every unwatched texture up again through the write index");
+        const auto expected = ahead ? Records : 0u;
+        Require(compared == expected && used == expected, "image table large: " + what + (ahead ? " did not compare its textures ahead and use the results" : " compared ahead"));
+        Fill(block, 51, ahead ? 0.375f : 0.125f);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        Require(!resources->Revalidate(shader), "image table large: " + what + " kept a table with a texture the CPU wrote");
+    }
+    AgcDriver::Graphics::RuntimeSwitches::Assign(RuntimeSwitch::NoReresolveCompareAhead, false);
 }
 
 void Run(AgcDriver::VulkanDevice& device, bool parallel, bool loose, bool skip) {
@@ -296,6 +495,7 @@ void Run(AgcDriver::VulkanDevice& device, bool parallel, bool loose, bool skip) 
     AgcDriver::GuestMemory::BumpCollectEpoch();
     Sample(device, changed, 43, block.Texels(43), "a table after two entries were written");
     Sample(device, changed, 47, block.Texels(47), "the other written entry");
+    Prove(device, block, parallel, loose, parallel && loose && skip, 51);
 }
 
 void RunBaseLevel(AgcDriver::VulkanDevice& device) {
@@ -309,7 +509,7 @@ void RunBaseLevel(AgcDriver::VulkanDevice& device) {
         words[7] |= SecondLevelOnly;
         words[9] |= TwoLevels;
     }
-    const auto result = Compile(device, block, FullTableCode);
+    const auto result = Compile(device, block, Srt.data(), Keys.data(), FullTableCode);
     const auto sample = [&](std::uint32_t record, const std::string& what) {
         std::array<float, Width> level{};
         for (std::uint32_t x = 0; x < Width; ++x) level[x] = block.Texels(record)[x / 2u];
@@ -501,13 +701,19 @@ void RewatchRun(AgcDriver::VulkanDevice& device) {
 
 int main(int argc, char** argv) {
     try {
-        if (argc > 1) Records = static_cast<std::uint32_t>(std::strtoul(argv[1], nullptr, 10));
+        const bool indexed = argc > 1 && std::strcmp(argv[1], "--index") == 0;
+        if (argc > 1 && !indexed) Records = static_cast<std::uint32_t>(std::strtoul(argv[1], nullptr, 10));
         Require(Records >= 512u && Records <= MaxRecords, "image table large: the record count is outside 512 to " + std::to_string(MaxRecords));
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         if (!AgcDriver::GuestMemory::WriteWatched()) {
             std::puts("guest memory has no write watch: the large image table test is skipped");
             return VulkanTestSkipped;
+        }
+        if (indexed) {
+            ProveIndexed(*device);
+            std::puts("image table large tests passed");
+            return 0;
         }
         for (const bool loose : {false, true}) {
             Run(*device, true, loose, true);
@@ -522,6 +728,7 @@ int main(int argc, char** argv) {
         RewatchRun(*device);
         AgcDriver::Graphics::RuntimeSwitches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoParallelTableCompare, false);
         AgcDriver::Graphics::RuntimeSwitches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoTableCompareSkip, false);
+        ProveHinted(*device);
         std::puts("image table large tests passed");
         return 0;
     } catch (const std::exception& error) {
