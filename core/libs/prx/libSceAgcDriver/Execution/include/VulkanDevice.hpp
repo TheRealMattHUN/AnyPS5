@@ -46,6 +46,18 @@ struct DispatchCompletion;
 // The module, layout and pipeline a compute dispatch binds (VulkanDevice::createComputePipeline).
 struct ComputePipelineObjects;
 
+class PipelineBuildClockPause {
+public:
+    explicit PipelineBuildClockPause(bool wanted);
+    ~PipelineBuildClockPause();
+    PipelineBuildClockPause(const PipelineBuildClockPause&) = delete;
+    PipelineBuildClockPause& operator=(const PipelineBuildClockPause&) = delete;
+    static bool Enabled();
+
+private:
+    const bool paused;
+};
+
 struct DeviceQueuePlan {
     std::uint32_t mainCount = 1;
     bool settle = false;
@@ -456,6 +468,7 @@ public:
     Graphics::PreparedDrawPtr PrepareDraw(const Graphics::State& graphics, const Pm4::DrawParameters& draw, std::span<const Graphics::CompiledShader> shaders, bool plan) const;
     bool DrawInputsInPlace() const;
     std::optional<std::string> KnownDrawRejection(const Graphics::State& graphics, std::span<const Graphics::CompiledShader> shaders) const;
+    bool DrawDescriptorsFit(const Graphics::State& graphics, std::span<const Graphics::CompiledShader> shaders) const;
     void ColorMetadataPass(const Graphics::ColorMetadataPass& pass);
     void DepthExpandPass(const Graphics::DepthExpandPass& pass);
     // A draw-cache hit recorded from its recipe (Graphics::DrawWithRecipe), under the mutex after
