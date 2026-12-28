@@ -114,7 +114,16 @@ public:
     virtual bool Unchanged(std::uint64_t address, std::size_t bytes, std::uint64_t generation) = 0;
     virtual std::uint64_t MappingSerial() = 0;
     virtual bool Mapped(std::uint64_t address, std::size_t bytes) = 0;
-    virtual std::uint64_t ChangeSerial() { return 0u; }
+    struct ChangeStamp {
+        std::uint64_t epoch = 0;
+        std::uint64_t proofSerial = 0;
+        std::uint64_t writeGeneration = 0;
+        std::uint64_t unwatchSerial = 0;
+        std::uint64_t forgetSerial = 0;
+        std::uint64_t allocationGeneration = 0;
+        bool operator==(const ChangeStamp&) const = default;
+    };
+    virtual ChangeStamp CurrentStamp() { return {}; }
 };
 
 class TextureService {
@@ -305,7 +314,7 @@ private:
     };
     using Lock = std::unique_lock<std::mutex>;
     struct FastProof {
-        std::uint64_t memory = 0;
+        BindlessMemory::ChangeStamp memory;
         std::uint64_t producer = 0;
         std::uint64_t releases = 0;
         std::uint64_t depth = 0;

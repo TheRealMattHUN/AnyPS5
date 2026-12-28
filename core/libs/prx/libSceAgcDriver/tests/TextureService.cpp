@@ -577,9 +577,9 @@ public:
         return mappedLocked(address, bytes);
     }
     bool reportChanges = true;
-    std::uint64_t ChangeSerial() override {
-        if (!reportChanges || onCollect || hookOnRetry || delayedSurface != 0u || failedPresentSurface != 0u || rejectedPresentSpan != 0u) return 0u;
-        return changeSerial.load(std::memory_order_acquire);
+    ChangeStamp CurrentStamp() override {
+        if (!reportChanges || onCollect || hookOnRetry || delayedSurface != 0u || failedPresentSurface != 0u || rejectedPresentSpan != 0u) return {};
+        return {changeSerial.load(std::memory_order_acquire)};
     }
     std::uint64_t Collects() const {
         return collects.load(std::memory_order_relaxed);

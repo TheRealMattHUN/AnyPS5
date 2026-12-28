@@ -1982,11 +1982,11 @@ void TextureService::setTableState(Tracked& tracked, TableState state) {
 }
 
 bool TextureService::fastProof(FastProof& proof) {
-    const auto memorySerial = memory->ChangeSerial();
-    if (memorySerial == 0u) return false;
+    const auto stamp = memory->CurrentStamp();
+    if (stamp.epoch == 0u) return false;
     const auto producer = resolver->ProducerSerial();
     if (!producer.has_value()) return false;
-    proof = {memorySerial, *producer, ReleasedTextureSerial(), DepthSurfacesSerial(), DepthSurfacesReleased(), MultisampleClaimSerial()};
+    proof = {stamp, *producer, ReleasedTextureSerial(), DepthSurfacesSerial(), DepthSurfacesReleased(), MultisampleClaimSerial()};
     return true;
 }
 
