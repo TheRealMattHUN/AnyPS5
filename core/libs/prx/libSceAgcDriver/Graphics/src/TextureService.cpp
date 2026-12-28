@@ -1,7 +1,10 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureService.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "BindlessImageAbi.hpp"
 #include "Recompiler.hpp"
 #include <algorithm>
@@ -159,6 +162,21 @@ void PrimeBindlessTables(const Context& context, std::span<const BindlessTableRe
 
 void ServeBindlessTables(const Context& context, Recorder& recorder, std::span<const BindlessTableRegistration> tables) {
     if (context.textureService == nullptr) return;
+    struct Cached {
+        const TextureService* service = nullptr;
+        std::vector<BindlessTableRegistration> tables;
+        std::vector<std::uint64_t> ids;
+    };
+    thread_local std::vector<Cached> caches;
+    Cached* cached = nullptr;
+    for (auto& entry : caches) {
+        if (entry.service != context.textureService || entry.tables.size() != tables.size()) continue;
+        if (std::equal(entry.tables.begin(), entry.tables.end(), tables.begin())) {
+            cached = &entry;
+            break;
+        }
+    }
+    if (cached != nullptr && context.textureService->TryServeFast(cached->ids, recorder)) return;
     std::vector<std::uint64_t> served;
     served.reserve(tables.size());
     const auto pending = Recorder::PendingWriteSnapshot();
@@ -170,6 +188,16 @@ void ServeBindlessTables(const Context& context, Recorder& recorder, std::span<c
         recorder.SyncThrough(registration.base, bytes);
     }
     context.textureService->Serve(served, recorder);
+    if (cached != nullptr) {
+        cached->ids = std::move(served);
+    } else {
+        if (caches.size() >= 64u) caches.erase(caches.begin());
+        Cached entry;
+        entry.service = context.textureService;
+        entry.tables.assign(tables.begin(), tables.end());
+        entry.ids = std::move(served);
+        caches.push_back(std::move(entry));
+    }
 }
 
 bool BindlessStatsRequested() {
@@ -229,6 +257,7 @@ std::uint64_t TextureService::Register(const BindlessTableRegistration& registra
     Require(registration.records != 0 && registration.dwords != 0u && registration.dwords <= Abi::DescriptorWords && registration.stride >= registration.dwords * 4u && registration.stride % 4u == 0u && !registration.uses.empty(), "a bindless table registration needs records, 1-8 T# dwords, a stride of at least those dwords in whole dwords and at least one use");
     std::lock_guard lock(mutex);
     if (const auto found = ids.find(registration); found != ids.end()) return found->second;
+    markDirty();
     const auto id = nextId++;
     auto keyUses = KeyUses(registration);
     auto& tracked = tables[id];
@@ -316,6 +345,7 @@ BindlessPrepared TextureService::prepare(const DeviceImageKeys::Key& key) {
 }
 
 TextureService::TableReadJob TextureService::beginRead(Tracked& tracked) {
+    markDirty();
     TableReadJob job{tracked.id, tracked.readTicket + 1u, tracked.span, tracked.firstPage, tracked.registration, tracked.onDemand};
     tracked.readTicket = job.ticket;
     tracked.state = TableState::Reading;
@@ -325,6 +355,7 @@ TextureService::TableReadJob TextureService::beginRead(Tracked& tracked) {
 bool TextureService::failRead(const TableReadJob& job) {
     const auto found = tables.find(job.id);
     if (found == tables.end() || found->second.state != TableState::Reading || found->second.readTicket != job.ticket) return false;
+    markDirty();
     found->second.state = TableState::Queued;
     changed.notify_all();
     return true;
@@ -370,6 +401,7 @@ bool TextureService::readTable(TableReadJob& job) {
     const auto found = tables.find(job.id);
     if (found == tables.end() || found->second.state != TableState::Reading || found->second.readTicket != job.ticket) return false;
     auto& tracked = found->second;
+    markDirty();
     tracked.words = std::move(shape.words);
     ++victimEpoch;
     ++idleEpoch;
@@ -763,6 +795,7 @@ void TextureService::completeSamplers(Tracked& tracked, Recorder& recorder, Lock
 }
 
 void TextureService::place(const DeviceImageKeys::Key& key, BindlessResolution resolution, Recorder& recorder, Lock& lock, std::uint64_t lastUsed) {
+    markDirty();
     auto entry = entries.extract(entries.try_emplace(key).first);
     decltype(backings) stagedBackings;
     for (const auto& backing : resolution.backings) {
@@ -812,6 +845,7 @@ void TextureService::place(const DeviceImageKeys::Key& key, BindlessResolution r
 BindlessResolution TextureService::take(const DeviceImageKeys::Key& key) {
     auto found = entries.find(key);
     Require(found != entries.end(), "the texture service dropped an entry it does not hold");
+    markDirty();
     auto resolution = std::move(found->second.resolution);
     entries.erase(found);
     permanentRefusals.erase(key);
@@ -831,6 +865,7 @@ void TextureService::install(const DeviceImageKeys::Key& key, BindlessResolution
 }
 
 void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder, Lock& lock, const BindlessPrepared* early, bool producerPending, bool retrySampler) {
+    markDirty();
     lock.unlock();
     const auto started = std::chrono::steady_clock::now();
     BindlessPrepared prepared;
@@ -1015,6 +1050,7 @@ bool TextureService::serveLargestOnDemand(const char* reason) {
 }
 
 void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Recorder& recorder, Lock& lock, bool missed, const Tracked* primed) {
+    if (!prepared.empty()) markDirty();
     std::size_t index = 0;
     std::size_t deferred = 0;
     std::optional<std::size_t> samplerRetry;
@@ -1156,6 +1192,7 @@ void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Rec
 }
 
 void TextureService::commitTable(Tracked& tracked, Recorder& recorder, Lock& lock, std::size_t limit) {
+    markDirty();
     const auto started = std::chrono::steady_clock::now();
     while (!tracked.pending.empty() && limit != 0) {
         const auto count = std::min(limit, tracked.pending.size());
@@ -1465,6 +1502,7 @@ void TextureService::stageMisses(Lock& lock) {
             auto misses = table.TakeMisses();
             lock.lock();
             unpreparedMisses = std::move(misses);
+            if (!unpreparedMisses.empty()) markDirty();
         }
         const auto fresh = unresolved(unpreparedMisses);
         decltype(missPendingKeys) keys(fresh.begin(), fresh.end());
@@ -1473,6 +1511,7 @@ void TextureService::stageMisses(Lock& lock) {
         prepared.reserve(fresh.size());
         for (const auto& key : fresh) prepared.push_back(prepare(key));
         lock.lock();
+        if (!prepared.empty() || !keys.empty()) markDirty();
         if (!prepared.empty()) missBatches.emplace_back(std::move(prepared));
         missPendingKeys.merge(keys);
         totals.misses += unpreparedMisses.size();
@@ -1493,6 +1532,7 @@ void TextureService::resolveMisses(Recorder& recorder, Lock& lock) {
 }
 
 void TextureService::commitMisses(Recorder& recorder, Lock& lock, bool background) {
+    if (!missBatches.empty()) markDirty();
     const bool serve = serveSerial != 0u;
     if (!serve) serveSerial = recorder.OpenSerial();
     enterPhase(InstallPhase::Misses);
@@ -1829,6 +1869,7 @@ void TextureService::commitEviction(std::set<DeviceImageKeys::Key>& staged, Reco
 
 void TextureService::retireNow(Recorder& recorder) {
     if (retiring.empty()) return;
+    markDirty();
     for (const auto& key : retiring) {
         const auto found = entries.find(key);
         if (found == entries.end()) continue;
@@ -1852,6 +1893,7 @@ void TextureService::retireNow(Recorder& recorder) {
 void TextureService::checkRefusalMapping(Recorder& recorder) {
     const auto serial = memory->MappingSerial();
     if (serial == refusalMappingSerial) return;
+    markDirty();
     decltype(retiring) invalidated;
     std::uint64_t keptRefusals = 0;
     for (const auto& [key, entry] : entries) {
@@ -1871,6 +1913,7 @@ void TextureService::checkMapping(Recorder& recorder) {
     checkRefusalMapping(recorder);
     const auto serial = memory->MappingSerial();
     if (serial == mappingSerial) return;
+    markDirty();
     bool woke = false;
     for (auto it = tables.begin(); it != tables.end();) {
         auto& tracked = it->second;
@@ -1903,11 +1946,47 @@ void TextureService::checkMapping(Recorder& recorder) {
     mappingSerial = serial;
 }
 
+void TextureService::markDirty() {
+    fastEpoch.fetch_add(1, std::memory_order_release);
+}
+
+bool TextureService::fastProof(FastProof& proof) {
+    const auto memorySerial = memory->ChangeSerial();
+    if (memorySerial == 0u) return false;
+    const auto producer = resolver->ProducerSerial();
+    if (!producer.has_value()) return false;
+    proof = {memorySerial, *producer, ReleasedTextureSerial(), DepthSurfacesSerial(), DepthSurfacesReleased(), MultisampleClaimSerial()};
+    return true;
+}
+
+bool TextureService::TryServeFast(std::span<const std::uint64_t> served, Recorder& recorder) {
+    Require(GuestMemory::GpuMutex().HeldByThisThread(), "the texture service publishes only under the GPU lock");
+    const auto& snapshot = fastSnapshot;
+    if (!snapshot.valid || snapshot.recorder != &recorder) return false;
+    if (served.size() != snapshot.ids.size() || !std::equal(served.begin(), served.end(), snapshot.ids.begin())) return false;
+    const auto started = std::chrono::steady_clock::now();
+    const auto batch = recorder.OpenSerial();
+    if (batch != snapshot.batch || recorder.HasQueuedKeyStores()) return false;
+    if (fastEpoch.load(std::memory_order_acquire) != snapshot.epoch) return false;
+    const auto tableState = table.FastStatus();
+    if (tableState.mutation != tableState.published || tableState.batch != batch || tableState.mutation != snapshot.tableMutation || tableState.misses != snapshot.misses) return false;
+    FastProof proof;
+    if (!fastProof(proof) || !(proof == snapshot.proof)) return false;
+    fastServes.fetch_add(1, std::memory_order_relaxed);
+    fastServeNanoseconds.fetch_add(Elapsed(started), std::memory_order_relaxed);
+    return true;
+}
+
 void TextureService::Serve(std::span<const std::uint64_t> served, Recorder& recorder) {
     Require(GuestMemory::GpuMutex().HeldByThisThread(), "the texture service publishes only under the GPU lock");
+    if (TryServeFast(served, recorder)) return;
     const auto started = std::chrono::steady_clock::now();
+    FastProof proofStart;
+    const bool proofKnown = fastProof(proofStart);
+    std::uint64_t epochAfter = 0;
     {
         Lock lock(mutex);
+        fastSnapshot.valid = false;
         checkRefusalMapping(recorder);
         retireNow(recorder);
         const auto serial = recorder.OpenSerial();
@@ -1926,6 +2005,7 @@ void TextureService::Serve(std::span<const std::uint64_t> served, Recorder& reco
                 if (tracked.state == TableState::Done && tracked.unmapped && !options.lazy && memory->Mapped(tracked.registration.base, static_cast<std::size_t>(tracked.span))) {
                     tracked.unmapped = false;
                     tracked.state = TableState::Queued;
+                    markDirty();
                 }
                 if (tracked.state == TableState::Done) redecode(tracked, lock);
                 else prepareServedTable(tracked, lock);
@@ -1952,10 +2032,43 @@ void TextureService::Serve(std::span<const std::uint64_t> served, Recorder& reco
         serveSerial = 0;
         ++victimEpoch;
         ++totals.serves;
+        epochAfter = fastEpoch.load(std::memory_order_acquire);
     }
     table.Publish(recorder);
+    const auto tableAfterPublish = table.FastStatus();
     std::lock_guard lock(mutex);
     totals.serveNanoseconds += Elapsed(started);
+    if (!proofKnown) return;
+    auto clean = perUseKeys.empty() && retiring.empty() && preparedTables == 0 && queue.empty() && missBatches.empty() && missPendingKeys.empty() && unpreparedMisses.empty() && !takingMisses;
+    if (clean) {
+        for (const auto& [id, tracked] : tables) {
+            if (tracked.state != TableState::Done || !tracked.pending.empty()) {
+                clean = false;
+                break;
+            }
+        }
+    }
+    if (clean) {
+        for (const auto& [key, entry] : entries) {
+            if (entry.retryProducer) {
+                clean = false;
+                break;
+            }
+        }
+    }
+    const auto batch = recorder.OpenSerial();
+    const auto tableState = table.FastStatus();
+    FastProof proofEnd;
+    if (!clean || fastEpoch.load(std::memory_order_acquire) != epochAfter || !fastProof(proofEnd) || !(proofEnd == proofStart) || tableState.mutation != tableState.published || tableState.batch != batch || tableState.mutation != tableAfterPublish.mutation || tableState.misses != tableAfterPublish.misses || recorder.HasQueuedKeyStores()) return;
+    fastSnapshot.valid = false;
+    fastSnapshot.recorder = &recorder;
+    fastSnapshot.batch = batch;
+    fastSnapshot.epoch = epochAfter;
+    fastSnapshot.tableMutation = tableState.mutation;
+    fastSnapshot.misses = tableState.misses;
+    fastSnapshot.proof = proofEnd;
+    fastSnapshot.ids.assign(served.begin(), served.end());
+    fastSnapshot.valid = true;
 }
 
 void TextureService::Publish(Recorder& recorder) {
@@ -1963,6 +2076,7 @@ void TextureService::Publish(Recorder& recorder) {
     const auto started = std::chrono::steady_clock::now();
     {
         Lock lock(mutex);
+        markDirty();
         retireNow(recorder);
         resolveMisses(recorder, lock);
         retireNow(recorder);
@@ -2022,6 +2136,7 @@ void TextureService::PrepareRevalidation() {
 void TextureService::Revalidate(Recorder& recorder) {
     const auto started = std::chrono::steady_clock::now();
     Lock lock(mutex);
+    markDirty();
     auto prepared = std::exchange(early, {});
     if (!prepared.empty() && memory->MappingSerial() != earlyMapping) {
         totals.earlyDropped += prepared.size();
@@ -2125,6 +2240,7 @@ void TextureService::Revalidate(Recorder& recorder) {
 void TextureService::AfterPresentWait(Recorder& recorder, std::uint64_t waitedNanoseconds) {
     {
         std::lock_guard lock(mutex);
+        markDirty();
         ++frame;
         if (waitedNanoseconds != 0) {
             ++totals.presentWaits;
@@ -2193,6 +2309,10 @@ void TextureService::hostBytes(Counts& counts) const {
 TextureService::Counts TextureService::Totals() const {
     std::lock_guard lock(mutex);
     auto counts = totals;
+    counts.fastServes = fastServes.load(std::memory_order_relaxed);
+    counts.fastServeNanoseconds = fastServeNanoseconds.load(std::memory_order_relaxed);
+    counts.serves += counts.fastServes;
+    counts.serveNanoseconds += counts.fastServeNanoseconds;
     counts.queued = queueDepth();
     counts.entries = entries.size();
     counts.imageSlots = imageSlots.size();
