@@ -134,6 +134,8 @@ struct ImageTableColumnSnapshot {
     bool outside = false;
     bool nested = false;
     bool pointerKeyed = false;
+    bool layoutOnly = false;
+    bool lazyLinear = false;
     std::uint64_t recordStart = 0;
     std::uint32_t recordStride = 0;
     std::uint32_t recordBytes = 0;
@@ -155,7 +157,7 @@ struct ImageTableColumnSnapshot {
     std::uint32_t stride = 0;
     std::uint32_t offset = 0;
     std::uint32_t dwords = 0;
-    std::vector<std::uint64_t> addresses;
+    SharedValues<std::uint64_t> addresses;
 
     bool operator==(const ImageTableColumnSnapshot& other) const = default;
 };

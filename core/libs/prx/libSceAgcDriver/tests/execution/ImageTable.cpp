@@ -131,7 +131,20 @@ alignas(256) std::array<std::uint32_t, MaxGroups * 128 * 4> Output{};
 alignas(256) std::array<std::uint32_t, 32> Srt{};
 constexpr std::uint32_t PaletteOffset = 0x40;
 constexpr std::uint32_t PaletteBytes = PaletteOffset + 256u * 32u;
-std::vector<std::uint32_t> Root(0x100000u);
+
+std::span<std::uint32_t> MapRoot() {
+    constexpr std::size_t words = 0x100000u;
+#ifdef _WIN32
+    void* memory = VirtualAlloc(nullptr, words * sizeof(std::uint32_t), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (memory == nullptr) throw std::runtime_error("cannot map the root of the pointer tables");
+#else
+    void* memory = mmap(nullptr, words * sizeof(std::uint32_t), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (memory == MAP_FAILED) throw std::runtime_error("cannot map the root of the pointer tables");
+#endif
+    return {static_cast<std::uint32_t*>(memory), words};
+}
+
+const std::span<std::uint32_t> Root = MapRoot();
 
 alignas(256) constexpr std::array<std::uint32_t, 28> TableCode{
     0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0x8f108202u, 0xf4200444u,
@@ -760,7 +773,7 @@ void ForEachSpirvInstruction(std::span<const std::uint32_t> words, Visit&& visit
     }
 }
 
-void RequireMissRingStoresExempt(std::span<const std::uint32_t> words) {
+void RequireMissRingStoresExempt(std::span<const std::uint32_t> words, bool guestStores) {
     std::set<std::uint32_t> pointerTypes;
     std::set<std::uint32_t> heapVariables;
     ForEachSpirvInstruction(words, [&](std::uint32_t opcode, std::span<const std::uint32_t> instruction) {
@@ -778,7 +791,7 @@ void RequireMissRingStoresExempt(std::span<const std::uint32_t> words) {
         if (store || atomic) ++stores;
     });
     Require(stores != 0u, "bindless heap: the lowered module writes no miss ring or seen table through the heap header's addresses");
-    Require(!AgcDriver::Graphics::SpirvStoresThroughAddresses(words), "bindless heap: the guest store scan counts the stores the emitter writes through the heap header's addresses");
+    Require(guestStores || !AgcDriver::Graphics::SpirvStoresThroughAddresses(words), "bindless heap: the guest store scan counts the stores the emitter writes through the heap header's addresses");
     std::vector<std::uint32_t> moved(words.begin(), words.end());
     std::uint32_t rebound = 0;
     for (std::size_t cursor = 5; cursor < moved.size(); cursor += moved[cursor] >> 16u) {
@@ -847,7 +860,7 @@ Outcome Execute(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> 
     outcome.bindlessHeap = result.bindlessHeap;
     outcome.bindlessTables = result.bindlessTables;
     if (result.bindlessHeap) {
-        RequireMissRingStoresExempt(result.spirv.Words());
+        RequireMissRingStoresExempt(result.spirv.Words(), result.bdaWrites);
         std::set<std::uint32_t> recordingLookup;
         std::set<std::uint32_t> probeFunctions;
         std::set<std::uint32_t> trueIds;
@@ -2292,6 +2305,32 @@ void RunPointerTests(AgcDriver::VulkanDevice& device) {
     Require(Faulted(over) && over.log.find("is written by its own dispatch") != std::string::npos, "pointer image table: a store over a selected entry did not fault:\n" + over.log);
 }
 
+alignas(256) constexpr auto PointerTableStoreCode = [] {
+    std::array<std::uint32_t, PointerCode.size() + 4u> code{};
+    const auto store = std::copy_n(PointerCode.begin(), PointerCode.size() - 1u, code.begin());
+    constexpr std::array<std::uint32_t, 5> StoreEntry128{0x7e1402ffu, PaletteOffset + 128u * 32u, 0xdc708000u, 0x0000040au, 0xbf810000u};
+    std::copy(StoreEntry128.begin(), StoreEntry128.end(), store);
+    return code;
+}();
+
+void RunBindlessTableStoreTest(AgcDriver::VulkanDevice& device) {
+    struct Registration {
+        void* data;
+        Registration(void* data, std::size_t bytes) : data(data) { GuestAllocations::Mutation().Add(data, bytes, true, true, true); }
+        ~Registration() { GuestAllocations::Mutation().Remove(data); }
+    } registered(Root.data(), Root.size() * sizeof(std::uint32_t));
+    Keys = {};
+    std::string failure;
+    try {
+        const auto outcome = RunPointer(device, PointerTableStoreCode, 1);
+        Require(outcome.bindlessHeap && !outcome.imageTableBinding, "layout-only table: the program storing through an address was not fully bindless");
+        failure = outcome.log;
+    } catch (const std::exception& error) {
+        failure = error.what();
+    }
+    Require(failure.find("image table at 0x") != std::string::npos && failure.find("is written by its own dispatch") != std::string::npos, "layout-only table: a fully bindless dispatch storing into its own table through an address was not refused: " + failure);
+}
+
 void RunLayoutOnlyTests(AgcDriver::VulkanDevice& device) {
     const char* scan = std::getenv("APS5_IMAGE_TABLE_KEY_SCAN");
     Require(BindlessHeap() && scan != nullptr && std::string_view(scan) == "0", "layout-only table: needs APS5_BINDLESS_IMAGES=1 and APS5_IMAGE_TABLE_KEY_SCAN=0");
@@ -2344,7 +2383,55 @@ void RunLayoutOnlyTests(AgcDriver::VulkanDevice& device) {
     const auto afterExpandedAgain = ShaderRecompiler::ResourceMaterializer::TableReuse();
     Require(layoutOnly == (afterExpandedAgain.layoutShared > afterExpanded.layoutShared), layoutOnly ? "layout-only table: a second capture of the expanded column did not reuse its layout" : "layout-only table: APS5_NO_BINDLESS_UNREAD_TABLES reused a layout snapshot after expansion");
     Require(!Faulted(expandedAgain) && expandedAgain.words == expanded.words && expandedAgain.variantId == expanded.variantId, "layout-only table: the reused expanded layout read differently:\n" + expandedAgain.log);
-    std::puts(layoutOnly ? "layout-only table: an unbounded bindless pointer column keeps its layout, is reused, invalidates on readability changes and reads the same entries" : "layout-only table: the column words are read with APS5_NO_BINDLESS_UNREAD_TABLES");
+    std::fill(Root.begin(), Root.end(), 0u);
+    SetEntry(0, Image(FloatTexels.data(), Format32Float));
+    SetEntry(1, Image(UintTexels.data(), Format32UInt));
+    SetEntry(2, Image(SintTexels.data(), Format32SInt));
+    Keys = {};
+    Keys[0] = 2;
+    Keys[1] = 0x08000000u;
+    const auto beforeBounded = ShaderRecompiler::ResourceMaterializer::TableReuse();
+    const auto bounded = RunPointer(device, PointerCode, 2);
+    const auto afterBounded = ShaderRecompiler::ResourceMaterializer::TableReuse();
+    Require(!Faulted(bounded), "layout-only table: bounded pointer entries faulted:\n" + bounded.log);
+    for (const auto& [group, entry] : expected) {
+        const auto* words = Root.data() + (PaletteOffset + entry * 32u) / 4u;
+        const auto control = RunDirect(device, PointClamp, {words[0], words[1], words[2], words[3]});
+        Require(Group(bounded, group) == Group(control, 0), "layout-only table: bounded pointer key " + Hex(Keys[group]) + " differs from the direct binding of entry " + std::to_string(entry));
+    }
+    Require(layoutOnly == (afterBounded.wordsRead == beforeBounded.wordsRead), layoutOnly ? "layout-only table: the capture read the words of a bounded bindless pointer column" : "layout-only table: APS5_NO_BINDLESS_UNREAD_TABLES did not read the bounded column words");
+    Require(afterBounded.layoutShared == beforeBounded.layoutShared, "layout-only table: the first bounded pointer capture reused a layout snapshot");
+    Require(bounded.bindlessHeap && bounded.bindlessTables.size() == 1u, "layout-only table: a bounded bindless pointer column registered no single table");
+    const auto& boundedRegistration = bounded.bindlessTables[0];
+    Require(boundedRegistration.base == paletteAddress && boundedRegistration.records == 256u && boundedRegistration.stride == 32u, "layout-only table: the bounded pointer registration is wrong");
+    Require(bounded.imageTableRanges == std::vector<std::pair<std::uint64_t, std::uint64_t>>{{paletteAddress, 256u * 32u}}, "layout-only table: the bounded pointer range is wrong");
+    const auto boundedSecond = RunPointer(device, PointerCode, 2);
+    const auto afterBoundedSecond = ShaderRecompiler::ResourceMaterializer::TableReuse();
+    Require(layoutOnly == (afterBoundedSecond.layoutShared > afterBounded.layoutShared), layoutOnly ? "layout-only table: a second capture of an unchanged bounded pointer column did not reuse its layout" : "layout-only table: APS5_NO_BINDLESS_UNREAD_TABLES reused a bounded layout snapshot");
+    Require(layoutOnly == (afterBoundedSecond.wordsRead == afterBounded.wordsRead), layoutOnly ? "layout-only table: the reused bounded layout read the column words" : "layout-only table: APS5_NO_BINDLESS_UNREAD_TABLES did not read the reused bounded column words");
+    Require(!Faulted(boundedSecond) && boundedSecond.words == bounded.words && boundedSecond.variantId == bounded.variantId && boundedSecond.bindlessTables == bounded.bindlessTables, "layout-only table: the reused bounded pointer layout read differently:\n" + boundedSecond.log);
+    Fill();
+    SetClassRecords();
+    Keys = {};
+    Keys[0] = 1u;
+    const auto beforeLinear = ShaderRecompiler::ResourceMaterializer::TableReuse();
+    const auto linear = RunDirectCode(device, TableDirectSamplerCode, PointClamp, Image(FloatTexels.data(), Format32Float));
+    const auto afterLinear = ShaderRecompiler::ResourceMaterializer::TableReuse();
+    Require(!Faulted(linear), "layout-only table: linear buffer-backed entries faulted:\n" + linear.log);
+    RequireRed(linear, 0, Lanes, [](std::uint32_t x) { return UintTexels[x]; }, "layout-only table: linear buffer-backed uint texels");
+    Require(layoutOnly == (afterLinear.wordsRead == beforeLinear.wordsRead), layoutOnly ? "layout-only table: the capture read the words of a linear bindless table" : "layout-only table: APS5_NO_BINDLESS_UNREAD_TABLES did not read the linear column words");
+    Require(afterLinear.layoutShared == beforeLinear.layoutShared, "layout-only table: the first linear capture reused a layout snapshot");
+    Require(linear.bindlessHeap && linear.bindlessTables.size() == 1u, "layout-only table: a linear bindless table registered no single table");
+    const auto& linearRegistration = linear.bindlessTables[0];
+    Require(linearRegistration.base == static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Table.data())) + 0x10u && linearRegistration.records == Records && linearRegistration.stride == Stride, "layout-only table: the linear table registration is wrong");
+    Require(linear.imageTableRanges == std::vector<std::pair<std::uint64_t, std::uint64_t>>{{static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Table.data())), sizeof(Table)}}, "layout-only table: the linear table range is wrong");
+    const auto linearSecond = RunDirectCode(device, TableDirectSamplerCode, PointClamp, Image(FloatTexels.data(), Format32Float));
+    const auto afterLinearSecond = ShaderRecompiler::ResourceMaterializer::TableReuse();
+    Require(layoutOnly == (afterLinearSecond.layoutShared > afterLinear.layoutShared), layoutOnly ? "layout-only table: a second capture of an unchanged linear table did not reuse its layout" : "layout-only table: APS5_NO_BINDLESS_UNREAD_TABLES reused a linear layout snapshot");
+    Require(layoutOnly == (afterLinearSecond.wordsRead == afterLinear.wordsRead), layoutOnly ? "layout-only table: the reused linear layout read the column words" : "layout-only table: APS5_NO_BINDLESS_UNREAD_TABLES did not read the reused linear column words");
+    Require(!Faulted(linearSecond) && linearSecond.words == linear.words && linearSecond.variantId == linear.variantId && linearSecond.bindlessTables == linear.bindlessTables, "layout-only table: the reused linear table layout read differently:\n" + linearSecond.log);
+    RunBindlessTableStoreTest(device);
+    std::puts(layoutOnly ? "layout-only table: bindless pointer and linear columns keep their layout, are reused, invalidate on readability changes and read the same entries" : "layout-only table: the column words are read with APS5_NO_BINDLESS_UNREAD_TABLES");
 }
 
 void RunPointerRecordTests(AgcDriver::VulkanDevice& device) {

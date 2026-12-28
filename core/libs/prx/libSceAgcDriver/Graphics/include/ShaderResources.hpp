@@ -695,6 +695,7 @@ private:
     bool variantKeySpansHold() const;
     std::vector<VariantWrite> variantWrites;
     bool variantWritesHold() const;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> imageTableRanges;
     std::array<std::size_t, 2> tableBindings{std::numeric_limits<std::size_t>::max(), std::numeric_limits<std::size_t>::max()};
     std::array<std::uint32_t, 2> tableElements{};
     std::array<std::size_t, 2> storageTableBindings{std::numeric_limits<std::size_t>::max(), std::numeric_limits<std::size_t>::max()};
