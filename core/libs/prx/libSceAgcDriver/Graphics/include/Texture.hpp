@@ -87,7 +87,7 @@ std::array<std::uint64_t, 2> StorageReadFormats(PFN_vkGetPhysicalDeviceFormatPro
 bool StorageSegmentsServe(const Context& context, const GuestTextureResource& descriptor, std::uint64_t guestBytes);
 bool StorageSegmentsServe(const Context& context, const StorageTexture& image);
 VkFormat HostStorageFormat(const Context& context, VkFormat format);
-bool StorageClearAvailable(const Context& context, std::uint32_t guestFormat, DccKeys keys);
+bool StorageClearAvailable(const Context& context, std::uint32_t guestFormat, bool alphaOnMsb, DccKeys keys);
 std::uint64_t SampledTextureMemory();
 std::array<std::uint64_t, VK_MAX_MEMORY_HEAPS> SampledTextureMemory(VkDevice device);
 
@@ -173,6 +173,7 @@ public:
     VkImageLayout Layout() const { return layout; }
     VkDeviceSize AllocationBytes() const { return allocationBytes; }
     std::optional<std::uint32_t> AllocationHeap() const { return owned ? owned->MemoryHeap() : std::nullopt; }
+    const void* AllocationIdentity() const { return owned != nullptr ? static_cast<const void*>(owned.get()) : this; }
     VkFormat ViewFormat() const { return viewFormat; }
     const VkComponentMapping& ViewComponents() const { return viewComponents; }
     // Whether this texture is a view of a storage image (no snapshot of its own).
@@ -371,6 +372,8 @@ public:
     // See PendingSerial: a change of a surface's source outside the registry (a unit shadow
     // retile) moves it too.
     static void BumpPendingSerial();
+    static void BumpPendingSerial(std::uint64_t address, std::uint64_t bytes);
+    static bool PendingUnchangedOver(std::uint64_t since, std::uint64_t address, std::uint64_t bytes);
     // Whether an image with results pending, or one a FlushPending is storing right now, overlaps
     // any of the [begin, end) ranges: one acquisition of the registry's mutex.
     static bool AnyPendingOverlaps(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
@@ -487,6 +490,7 @@ public:
         std::uint64_t refreshes;
     };
     static OrderedSkipCounts TakeOrderedSkipCounts();
+    static std::uint64_t GpuClears();
     static void SetFlushFailureForTest(bool fail);
     static int TakeFlushFailureForTest();
     static void SetStoreFailureForTest(bool fail);
@@ -937,6 +941,7 @@ private:
     bool overlaps(std::uint64_t address, std::size_t bytes) const;
     bool pendingUnitsOverlap(std::uint64_t address, std::size_t bytes) const;
     bool pendingOverlapsRange(std::uint64_t address, std::size_t bytes) const;
+    void bumpPendingOwn() const;
     static bool trapReadsAtLabel(const StorageTexture* texture);
     // Whether the image is live (not released) and overlaps the fill: the test that gives ClassifyFill
     // its overlapping images, and that NoteKeysFill and ClearByKeysFill use to bound the key match.

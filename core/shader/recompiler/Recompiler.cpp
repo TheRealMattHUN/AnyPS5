@@ -17,6 +17,7 @@
 #include "CompiledVariant.hpp"
 #include "VertexInputSpecialization.hpp"
 #include "FragmentOutputSpecialization.hpp"
+#include "SpirvBackend/SpirvBufferFormat.hpp"
 #include "SpirvBackend/SpirvSpecialization.hpp"
 #include <spirv/unified1/spirv.hpp>
 #include "SpirvBackend/SpirvAnalysis.hpp"
@@ -1088,9 +1089,10 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     bool registration = request.target.registrationModules && request.shader.stage == ShaderStage::Fragment;
     program.Metadata().bindingLayoutComplete = false;
     const bool stencilReplay = request.shader.stage == ShaderStage::Fragment && std::ranges::any_of(program.Info().outputs, [](const StageOutput& output) { return output.kind == StageOutputKind::StencilRef; }) && std::ranges::find(request.target.supportedCapabilities, static_cast<std::uint32_t>(spv::CapabilityStencilExportEXT)) == request.target.supportedCapabilities.end();
+    const bool imageState = !request.graphics || !request.graphics->specializedImageSelectors;
     const bool quadPixelMask = request.shader.stage == ShaderStage::Fragment && request.context.pixel && request.context.pixel->RuntimeQuadPixelMask();
     const bool bindlessTables = BindlessLowering(request) && ResourceMaterializer::AllBindlessImageTables(program.Info(), program.Resources().stage);
-    auto bindings = bindingAllocator.Allocate(program, request.layout, registration, stencilReplay, true, quadPixelMask, bindlessTables);
+    auto bindings = bindingAllocator.Allocate(program, request.layout, registration, stencilReplay, true, quadPixelMask, bindlessTables, imageState);
     const bool usesBindlessHeap = BindlessLowering(request) && ResourceMaterializer::UsesBindlessImages(program.Info(), program.Resources().stage);
     const auto fitsDescriptorLimits = [&] {
         const bool compute = program.Resources().stage == IrShaderStage::Compute;
@@ -1110,7 +1112,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
             static std::set<std::uint64_t> logged;
             if (std::lock_guard lock(mutex); logged.insert(request.shader.codeAddress).second) std::fprintf(stderr, "[runtime-descriptor-fields] 0x%llx specializes its image and sampler heaps: %s\n", static_cast<unsigned long long>(request.shader.codeAddress), refusal);
             program.Metadata().bindingLayoutComplete = false;
-            bindings = bindingAllocator.Allocate(program, request.layout, false, stencilReplay, false, quadPixelMask, bindlessTables);
+            bindings = bindingAllocator.Allocate(program, request.layout, false, stencilReplay, false, quadPixelMask, bindlessTables, imageState);
         }
         if (usesBindlessHeap && request.target.descriptorLimits && !fitsDescriptorLimits()) {
             throw std::runtime_error("the bindless heap layout exceeds a descriptor limit of the device");
@@ -1228,7 +1230,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     if (registration && result.spirv.size() > request.target.registrationWordLimit) {
         registration = false;
         program.Metadata().bindingLayoutComplete = false;
-        bindings = bindingAllocator.Allocate(program, request.layout, false, stencilReplay, true, quadPixelMask, bindlessTables);
+        bindings = bindingAllocator.Allocate(program, request.layout, false, stencilReplay, true, quadPixelMask, bindlessTables, imageState);
         specializeUnfitLayout();
         targetOptions.registrationModules = false;
         result.spirv = spirvEmitter.Emit(program, inputInfo, bindings, targetOptions, &emitted);
@@ -2132,7 +2134,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
             auto& formatComponents = result.vertexAttributes.back().formatComponents;
             formatComponents = 1u;
             for (std::uint32_t component = 0; component < 4u; ++component) {
-                const auto selector = (input.outputMask & (1u << component)) != 0u ? (resource.fields[3] >> (component * 3u)) & 7u : 0u;
+                const auto selector = (input.outputMask & (1u << component)) != 0u ? FormattedSelector(format, component, (resource.fields[3] >> (component * 3u)) & 7u) : 0u;
                 if (selector == 2u || selector == 3u) {
                     const auto& fields = resource.fields;
                     char message[192];

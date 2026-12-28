@@ -109,7 +109,8 @@ public:
 
     static constexpr std::uint32_t CallsVersion = 6;
 
-    explicit FrameCaptureWriter(const std::filesystem::path& directory, int level = 1, std::uint64_t cacheBudget = CachedDeltaBytes, std::uint32_t callsFormat = CallsVersion);
+    explicit FrameCaptureWriter(const std::filesystem::path& directory, int level = 1, std::uint64_t cacheBudget = CachedDeltaBytes, std::uint32_t callsFormat = CallsVersion, bool stage = false);
+    ~FrameCaptureWriter();
     FrameCaptureWriter(const FrameCaptureWriter&) = delete;
     FrameCaptureWriter& operator=(const FrameCaptureWriter&) = delete;
 
@@ -118,6 +119,7 @@ public:
     std::uint64_t WriteSnapshot(std::uint64_t address, std::span<const std::byte> bytes);
     void WriteDelta(std::uint64_t group, std::uint64_t completed, std::uint64_t address, std::span<const std::byte> bytes);
     void WriteReference(std::uint64_t index, std::uint64_t address, std::span<const std::byte> pixels);
+    void Publish();
     void Finish(std::string_view header);
 
     std::uint64_t RawBytes() const;
@@ -139,8 +141,12 @@ private:
     std::vector<std::byte> compress(std::span<const std::byte> bytes) const;
     void cacheDelta(const DeltaKey& key, std::uint64_t offset, std::uint64_t compressedBytes, std::shared_ptr<const std::vector<std::byte>> bytes);
 
+    void removeStaging() noexcept;
+
     std::filesystem::path directory;
+    std::filesystem::path staging;
     int level;
+    bool createdDirectory = false;
     mutable std::mutex mutex;
     std::ofstream calls;
     std::ofstream memory;
