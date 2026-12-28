@@ -262,6 +262,7 @@ struct ImageTableReuseCounts {
     std::uint64_t precompared = 0;
     std::uint64_t precompareUsed = 0;
     std::uint64_t lookupsSkipped = 0;
+    std::uint64_t trackedProofMemoHits = 0;
 };
 ImageTableReuseCounts ImageTableReuses();
 void SetPrecompareHookForTest(void (*hook)());
