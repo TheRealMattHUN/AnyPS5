@@ -2080,12 +2080,12 @@ void TextureService::Serve(std::span<const std::uint64_t> served, Recorder& reco
     if (!proofKnown) return;
     const bool clean = perUseKeys.empty() && retiring.empty() && preparedTables == 0 && unfinishedTables == 0 && retryProducers == 0 && queue.empty() && missBatches.empty() && missedSamplers.empty() && missPendingKeys.empty() && unpreparedMisses.empty() && !takingMisses;
     if (!clean || fastEpoch.load(std::memory_order_acquire) != epochAfter) return;
+    const auto batch = recorder.OpenSerial();
     for (const auto id : served) {
         const auto& tracked = tables.at(id);
-        if (tracked.unmapped || tracked.oldest == 0u || tracked.surfaceEpoch != surfaceEpoch || tracked.evictionEpoch != evictionEpoch) return;
+        if (tracked.lastUsed != batch || tracked.unmapped || tracked.oldest == 0u || tracked.surfaceEpoch != surfaceEpoch || tracked.evictionEpoch != evictionEpoch) return;
         if (!tracked.onDemand && tracked.samplerEpoch != samplerEpoch) return;
     }
-    const auto batch = recorder.OpenSerial();
     const auto tableState = table.FastStatus();
     FastProof proofEnd;
     if (!fastProof(proofEnd) || !(proofEnd == proofStart) || tableState.mutation != tableState.published || tableState.batch != batch || tableState.mutation != tableAfterPublish.mutation || tableState.misses != tableAfterPublish.misses || table.HasUntakenMisses() || recorder.HasQueuedKeyStores()) return;

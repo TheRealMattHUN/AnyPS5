@@ -3054,6 +3054,13 @@ void serveFastPathTests(const Device& device) {
     AgcDriver::Graphics::ServeBindlessTables(serving, recorder, other);
     AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
     Require(next.Totals().registered == 2u && next.Find(fixture.Key(0u)).has_value(), "a new service reused the previous service's cached table IDs");
+    const std::array<BindlessTableRegistration, 1> split{fixture.Registration(20u, 1u)};
+    fixture.resolver->onCommit = [&] { Advance(recorder); };
+    const auto beforeSplit = recorder.OpenSerial();
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, split);
+    const auto afterSplit = next.Totals().fastServes;
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, split);
+    Require(recorder.OpenSerial() > beforeSplit && next.Totals().fastServes == afterSplit, "a submission inside a serve left the table marked as idle in the new batch");
     recorder.Sync();
     std::cout << "serve fast path: unchanged repeated serves skip the service locks, publish and memory validation; writes, seen clears and new batches fall back once; alternating tables stay fast\n";
 }
