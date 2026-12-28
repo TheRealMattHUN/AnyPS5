@@ -213,6 +213,7 @@ public:
 
     static Options OptionsFromEnvironment(std::uint64_t defaultBudgetBytes);
 
+    std::uint64_t InstanceId() const { return instanceId; }
     BindlessTable& Table() { return table; }
     const BindlessTable& Table() const { return table; }
     std::uint64_t Register(const BindlessTableRegistration& registration);
@@ -313,7 +314,7 @@ private:
         bool operator==(const FastProof&) const = default;
     };
     struct ServeSnapshot {
-        const Recorder* recorder = nullptr;
+        std::uint64_t recorderId = 0;
         std::uint64_t batch = 0;
         std::uint64_t epoch = 0;
         std::uint64_t tableMutation = 0;
@@ -364,13 +365,13 @@ private:
     void enterPhase(InstallPhase next);
     void deferReplacement(const DeviceImageKeys::Key& key, Recorder& recorder);
     std::uint64_t currentBudget();
-    void redecode(Tracked& table, Lock& lock);
+    bool redecode(Tracked& table, Lock& lock);
     void reverify(Tracked& table, Recorder& recorder, Lock& lock);
     void completeSamplers(Tracked& table, Recorder& recorder, Lock& lock, bool afterMisses);
     bool addVariant(SamplerVariants& variants, const DeviceImageKeys::Key& key) const;
     SamplerVariants scanVariants(const Tracked& table) const;
     static std::set<DeviceImageKeys::Key> samplerKeys(const Tracked& table, const SamplerVariants& variants);
-    void revalidateServed(Tracked& table, Recorder& recorder, Lock& lock);
+    bool revalidateServed(Tracked& table, Recorder& recorder, Lock& lock);
     void resolveMisses(Recorder& recorder, Lock& lock);
     void commitMisses(Recorder& recorder, Lock& lock, bool background);
     std::vector<DeviceImageKeys::Key> unresolved(std::span<const DeviceImageMiss> misses);
@@ -384,6 +385,8 @@ private:
     std::size_t queueDepth() const;
     void hostBytes(Counts& counts) const;
 
+    inline static std::atomic<std::uint64_t> nextInstanceId{1};
+    const std::uint64_t instanceId = nextInstanceId.fetch_add(1, std::memory_order_relaxed);
     BindlessTable& table;
     std::shared_ptr<BindlessResolver> resolver;
     std::shared_ptr<BindlessMemory> memory;
@@ -460,6 +463,7 @@ private:
 
 std::vector<std::pair<std::uint64_t, std::uint64_t>> BindlessReadableRanges(const ShaderRecompiler::RecompileResult& program);
 void PrimeBindlessTables(const Context& context, std::span<const BindlessTableRegistration> tables);
+void SyncBindlessTableWrites(Recorder& recorder, std::span<const BindlessTableRegistration> tables);
 void ServeBindlessTables(const Context& context, Recorder& recorder, std::span<const BindlessTableRegistration> tables);
 std::uint64_t BindlessOldPathNanoseconds();
 void AddBindlessOldPathNanoseconds(std::uint64_t nanoseconds);

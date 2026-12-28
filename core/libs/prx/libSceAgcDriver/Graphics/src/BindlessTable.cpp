@@ -241,8 +241,10 @@ void BindlessTable::drain(const std::shared_ptr<Rings>& rings, const std::shared
     if (rings->holds.contains(drained.get())) {
         try {
             rings->deferred.push_back(drained);
+            rings->missSerial.fetch_add(1, std::memory_order_release);
         } catch (...) {
             rings->clearSeen = true;
+            rings->mutation.fetch_add(1, std::memory_order_release);
             throw;
         }
         return;
@@ -295,6 +297,11 @@ void BindlessTable::ForgetReportedMisses() {
     std::lock_guard lock(rings->mutex);
     rings->clearSeen = true;
     rings->mutation.fetch_add(1, std::memory_order_release);
+}
+
+bool BindlessTable::HasUntakenMisses() const {
+    std::lock_guard lock(rings->mutex);
+    return !rings->misses.empty() || !rings->deferred.empty();
 }
 
 std::vector<DeviceImageMiss> BindlessTable::TakeMisses() {

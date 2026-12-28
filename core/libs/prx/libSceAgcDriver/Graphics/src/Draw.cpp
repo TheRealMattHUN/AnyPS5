@@ -3983,7 +3983,7 @@ bool ParallelAtlasEnabled() {
 }
 
 struct BindlessShaderCache {
-    const TextureService* service = nullptr;
+    std::uint64_t serviceId = 0;
     std::vector<BindlessTableRegistration> tables;
     std::vector<std::uint64_t> ids;
 };
@@ -4004,10 +4004,12 @@ bool serveBindlessTables(const Context& context, Recorder& recorder, std::span<c
     std::size_t count = 0;
     for (const auto& shader : shaders) {
         if (!shader.program->bindlessHeap) continue;
+        SyncBindlessTableWrites(recorder, shader.program->bindlessTables);
+        if (!cached) continue;
         const auto found = caches.find(shader.program);
-        if (found == caches.end() || found->second.service != &service || found->second.tables.size() != shader.program->bindlessTables.size() || !std::equal(found->second.tables.begin(), found->second.tables.end(), shader.program->bindlessTables.begin())) {
+        if (found == caches.end() || found->second.serviceId != service.InstanceId() || found->second.tables.size() != shader.program->bindlessTables.size() || !std::equal(found->second.tables.begin(), found->second.tables.end(), shader.program->bindlessTables.begin())) {
             cached = false;
-            break;
+            continue;
         }
         count += found->second.ids.size();
     }
@@ -4025,11 +4027,12 @@ bool serveBindlessTables(const Context& context, Recorder& recorder, std::span<c
     for (const auto& shader : shaders) {
         if (!shader.program->bindlessHeap) continue;
         auto& entry = caches[shader.program];
-        entry.service = &service;
+        entry.serviceId = 0;
         entry.tables.assign(shader.program->bindlessTables.begin(), shader.program->bindlessTables.end());
         entry.ids.clear();
         entry.ids.reserve(shader.program->bindlessTables.size());
         for (const auto& registration : shader.program->bindlessTables) entry.ids.push_back(service.Register(registration));
+        entry.serviceId = service.InstanceId();
         servedIds.insert(servedIds.end(), entry.ids.begin(), entry.ids.end());
     }
     service.Serve(servedIds, recorder);

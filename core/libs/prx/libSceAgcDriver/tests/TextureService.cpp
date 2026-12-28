@@ -576,8 +576,9 @@ public:
         std::lock_guard lock(mutex);
         return mappedLocked(address, bytes);
     }
+    bool reportChanges = true;
     std::uint64_t ChangeSerial() override {
-        if (watchedSurface != 0u || onCollect || hookOnRetry || uncollectable || delayedSurface != 0u || failedPresentSurface != 0u || rejectedPresentSpan != 0u) return 0u;
+        if (!reportChanges || onCollect || hookOnRetry || delayedSurface != 0u || failedPresentSurface != 0u || rejectedPresentSpan != 0u) return 0u;
         return changeSerial.load(std::memory_order_acquire);
     }
     std::uint64_t Collects() const {
@@ -2966,7 +2967,8 @@ void serveFastPathTests(const Device& device) {
     recorder.Activate();
     TextureService::Options options;
     options.worker = false;
-    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::optional<TextureService> storage;
+    auto& service = storage.emplace(*fixture.table, fixture.resolver, fixture.memory, options);
     auto serving = fixture.context;
     serving.textureService = &service;
     const std::array<BindlessTableRegistration, 1> tables{fixture.Registration(0u, 8u)};
@@ -3020,6 +3022,38 @@ void serveFastPathTests(const Device& device) {
         Require(service.Totals().fastServes == ++alternating && fixture.memory->Collects() == alternatingCollects && fixture.table->Totals().publications == alternatingPublications,
                 "serving two primed tables in turn did not keep a fast path snapshot for each of them");
     }
+    recorder.OnComplete([&fixture] {
+        fixture.records[2u].salt += 1000u;
+        fixture.write(2u, true);
+    });
+    recorder.NotePendingWrite(fixture.Address(2u), 32u);
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    Require(fixture.records[2u].salt == 1002u && service.Find(fixture.Key(2u)).has_value(), "a cached serve bypassed a pending write to its descriptors");
+
+    const std::array<BindlessTableRegistration, 1> uncovered{fixture.Registration(16u, 1u)};
+    fixture.memory->uncollectable = true;
+    fixture.memory->watchedSurface = fixture.Address(16u);
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, uncovered);
+    fixture.records[16u].salt += 1000u;
+    fixture.write(16u, false);
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, uncovered);
+    Require(service.Find(fixture.Key(16u)).has_value(), "a cached serve missed a rewrite to an uncovered table");
+
+    fixture.memory->watchedSurface = fixture.resolver->Surface(0u);
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    const auto untracked = service.Totals();
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    Require(service.Totals().fastServes == untracked.fastServes && service.Totals().servedStale > untracked.servedStale,
+            "a repeated serve skipped validation of an uncovered image");
+    recorder.Sync();
+
+    fixture.memory->uncollectable = false;
+    fixture.memory->watchedSurface = 0u;
+    auto& next = storage.emplace(*fixture.table, fixture.resolver, fixture.memory, options);
+    serving.textureService = &next;
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, other);
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    Require(next.Totals().registered == 2u && next.Find(fixture.Key(0u)).has_value(), "a new service reused the previous service's cached table IDs");
     recorder.Sync();
     std::cout << "serve fast path: unchanged repeated serves skip the service locks, publish and memory validation; writes, seen clears and new batches fall back once; alternating tables stay fast\n";
 }
@@ -4330,6 +4364,7 @@ void surfaceRangeTests(const Device& device) {
     };
     {
         Fixture fixture(device);
+        fixture.memory->reportChanges = false;
         Recorder recorder(fixture.context, device.Timeline());
         recorder.Activate();
         TextureService::Options options;
@@ -4431,6 +4466,7 @@ void surfaceRangeTests(const Device& device) {
     }
     {
         Fixture fixture(device, 64u, 128u);
+        fixture.memory->reportChanges = false;
         Recorder recorder(fixture.context, device.Timeline());
         recorder.Activate();
         TextureService::Options options;
@@ -4466,6 +4502,7 @@ void servedEntryTests(const Device& device) {
     for (const bool retry : {false, true}) {
         const std::string pass = retry ? " in the individual collection" : " in the merged collection";
         Fixture fixture(device);
+        fixture.memory->reportChanges = false;
         Recorder recorder(fixture.context, device.Timeline());
         recorder.Activate();
         TextureService::Options options;

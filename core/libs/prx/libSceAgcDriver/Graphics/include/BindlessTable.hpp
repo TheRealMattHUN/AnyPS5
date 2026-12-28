@@ -56,6 +56,7 @@ public:
     std::uint32_t Retire(const std::function<bool(const Key&, const DeviceImageValue&)>& drop);
     void Publish(Recorder& recorder);
     std::vector<DeviceImageMiss> TakeMisses();
+    bool HasUntakenMisses() const;
     std::shared_ptr<void> HoldRing();
     void ForgetReportedMisses();
     std::uint32_t RingCapacity() const { return ringCapacity; }
