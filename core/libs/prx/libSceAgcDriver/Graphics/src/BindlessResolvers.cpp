@@ -184,6 +184,7 @@ std::uint64_t GuestBindlessMemory::ChangeSerial() {
     const auto mix = [](std::uint64_t hash, std::uint64_t value) { return hash ^ (value + 0x9e3779b97f4a7c15ull + (hash << 6u) + (hash >> 2u)); };
     auto serial = epoch;
     serial = mix(serial, GuestMemory::ProofSerial());
+    serial = mix(serial, GuestMemory::WriteGeneration());
     serial = mix(serial, GuestMemory::UnwatchSerial());
     serial = mix(serial, GuestMemory::ForgetSerial());
     serial = mix(serial, GuestAllocations::GuestAllocationsGeneration_nid_postfix());
