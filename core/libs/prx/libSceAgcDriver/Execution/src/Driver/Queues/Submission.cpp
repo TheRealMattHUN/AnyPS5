@@ -1361,7 +1361,7 @@ void Driver::executeCommandsAt(Submission& stalled, PerformanceTimer& timing, bo
         std::lock_guard lock(mutex);
         registry = shaders;
     }
-    if (registry != nullptr) AwaitReferencedPreparations(*registry, scan.addresses);
+    if (registry != nullptr) AwaitReferencedPreparations(*registry, scan.addresses, true);
     if (LibraryPrebuildsWaiting()) PrioritizeLibraryPrebuilds(BoundGraphicsPrograms(tail));
     if (APS5_ENABLE_TIMING_LOG) tail.validatedAt = std::chrono::steady_clock::now();
     waitForFlipRoom(tail);

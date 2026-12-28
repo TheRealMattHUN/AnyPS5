@@ -6,6 +6,7 @@
 #include "prx/libSceAgcDriver/Submit/include/Acb.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
+#include "prx/libkernel/Time/include/Time.hpp"
 #include "VulkanTestDevice.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -397,11 +398,13 @@ int main(int argc, char** argv) {
         bool cpuRounds = false;
         bool holdBackground = false;
         bool twoQueues = false;
+        bool pipelineClock = false;
         for (int index = 1; index < argc; ++index) {
             const std::string_view argument(argv[index]);
             if (argument == "--cpu-rounds") cpuRounds = true;
             else if (argument == "--held-background") holdBackground = true;
             else if (argument == "--two-queues") twoQueues = true;
+            else if (argument == "--pipeline-clock") pipelineClock = true;
             else if (argument == "--two-sites") mode = Mode::TwoSites;
             else if (argument == "--two-sites-far") mode = Mode::TwoSitesFar;
             else if (argument == "--two-sites-scc") mode = Mode::TwoSitesScc;
@@ -413,7 +416,7 @@ int main(int argc, char** argv) {
             else if (argument == "--table-sequence") mode = Mode::TableSequence;
             else if (argument == "--many-targets") mode = Mode::ManyTargets;
             else if (argument == "--written-before") mode = Mode::WrittenBefore;
-            else throw std::runtime_error("usage: [--cpu-rounds] [--two-sites | --two-sites-far | --two-sites-scc | --wide-table | --straight-over | --straight-at | --misaligned-callee | --long-callees | --table-sequence | --many-targets | --written-before]");
+            else throw std::runtime_error("usage: [--cpu-rounds] [--pipeline-clock] [--two-sites | --two-sites-far | --two-sites-scc | --wide-table | --straight-over | --straight-at | --misaligned-callee | --long-callees | --table-sequence | --many-targets | --written-before]");
         }
         const bool loops = mode != Mode::StraightOver && mode != Mode::StraightAt;
         setenv("APS5_SPLIT_TABLE_CALLS", "1", 1);
@@ -497,8 +500,19 @@ int main(int argc, char** argv) {
                 AppendDispatch(packet, Address(block + WriterOffset), writerData);
                 AppendWrite(packet, Address(table + (entries.size() - 1u) * 2u), targets[0]);
             }
-            AppendDispatch(packet, Address(callerBlock), userData);
-            Submit(packet);
+            const auto dispatchSplit = [&] {
+                const auto generation = KernelGuestClockPauseGeneration_nid_no_patch();
+                AppendDispatch(packet, Address(callerBlock), userData);
+                Submit(packet);
+                return KernelGuestClockPauseGeneration_nid_no_patch() - generation;
+            };
+            const auto firstHolds = dispatchSplit();
+            if (pipelineClock) {
+                Require(firstHolds != 0, "split table call driver: the first split dispatch did not hold the guest clock while it built its parts");
+                dispatchSplit();
+                const auto holds = dispatchSplit();
+                Require(holds == 0, "split table call driver: a split dispatch whose parts were all built held the guest clock " + std::to_string(holds) + " times");
+            }
             Require(!held || !held->Expired(), "the active split dispatch waited for a background compile slot");
             AgcDriver::GuestMemory::Read(Address(output), std::as_writable_bytes(std::span(output, Lanes * Groups)));
             if (mode == Mode::WrittenBefore) {
