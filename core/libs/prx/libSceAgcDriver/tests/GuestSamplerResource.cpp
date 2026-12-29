@@ -151,8 +151,12 @@ VKAPI_ATTR void VKAPI_CALL captureDestroySampler(VkDevice, VkSampler, const VkAl
 struct LimitedSamplers {
     static inline std::size_t live = 0;
     static inline std::size_t limit = 0;
+    static inline std::size_t rejected = 0;
     static VKAPI_ATTR VkResult VKAPI_CALL Create(VkDevice, const VkSamplerCreateInfo*, const VkAllocationCallbacks*, VkSampler* sampler) {
-        if (live >= limit) return VK_ERROR_TOO_MANY_OBJECTS;
+        if (live >= limit) {
+            ++rejected;
+            return VK_ERROR_TOO_MANY_OBJECTS;
+        }
         *sampler = reinterpret_cast<VkSampler>(++live);
         return VK_SUCCESS;
     }
@@ -422,7 +426,11 @@ void RunSamplerCacheLimitTests(const Fields& base) {
     Context context{};
     context.limits.maxSamplerAnisotropy = 1.0f;
     context.deviceProc = LimitedSamplers::Proc;
+    std::atomic<std::uint32_t> live{0};
+    context.liveSamplers = &live;
+    context.limits.maxSamplerAllocationCount = Limit;
     LimitedSamplers::limit = Limit;
+    LimitedSamplers::rejected = 0;
     const auto get = [&](SamplerCache& cache, std::uint32_t index) {
         auto words = pack(base);
         words[1] = index << 12u;
@@ -446,7 +454,12 @@ void RunSamplerCacheLimitTests(const Fields& base) {
         for (std::uint32_t index = 0; index < 3u; ++index) Require(get(cache, index) == held[index], "a failed creation dropped a held sampler from the cache");
         Require(cache.Hits() == hits + 3u, "a held sampler was not served from the cache after a failed creation");
     }
-    Require(LimitedSamplers::live == 0u, "the sampler cache leaked a sampler after a failed creation");
+    Require(LimitedSamplers::rejected == 0u, "the sampler cache called Vulkan at the device allocation limit");
+    Require(LimitedSamplers::live == 0u && live.load() == 0u, "the sampler cache leaked a sampler after a failed creation");
+    LimitedSamplers::limit = 0;
+    VkSampler handle = VK_NULL_HANDLE;
+    const VkSamplerCreateInfo info{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    Require(context.CreateSampler(info, handle) == VK_ERROR_TOO_MANY_OBJECTS && live.load() == 0u, "a failed sampler creation leaked its reservation");
 }
 
 bool SameSwizzles(const VkComponentMapping& left, const VkComponentMapping& right) {
