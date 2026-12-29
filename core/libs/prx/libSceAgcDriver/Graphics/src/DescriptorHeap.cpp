@@ -126,7 +126,7 @@ DescriptorHeap::DescriptorHeap(const Context& context, Capacities capacities) : 
         nullInfo.minFilter = VK_FILTER_NEAREST;
         nullInfo.addressModeU = nullInfo.addressModeV = nullInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         nullInfo.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
-        Check(context.Function<PFN_vkCreateSampler>("vkCreateSampler")(context.device, &nullInfo, nullptr, &nullSampler), "vkCreateSampler descriptor heap null sampler");
+        Check(context.CreateSampler(nullInfo, nullSampler), "vkCreateSampler descriptor heap null sampler");
         const std::array<VkDescriptorImageInfo, static_cast<std::size_t>(Array::Count)> nulls{{{nullSampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED}, {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}, {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL}}};
         for (std::size_t index = 0; index < arrays.size(); ++index) {
             arrays[index].entries.push_back(nulls[index]);
@@ -148,7 +148,7 @@ void DescriptorHeap::release() noexcept {
     for (const auto& item : views) context.Function<PFN_vkDestroyDescriptorSetLayout>("vkDestroyDescriptorSetLayout")(context.device, item.layout, nullptr);
     if (emptyLayout != VK_NULL_HANDLE) context.Function<PFN_vkDestroyDescriptorSetLayout>("vkDestroyDescriptorSetLayout")(context.device, emptyLayout, nullptr);
     emptyLayout = VK_NULL_HANDLE;
-    if (nullSampler != VK_NULL_HANDLE) context.Function<PFN_vkDestroySampler>("vkDestroySampler")(context.device, nullSampler, nullptr);
+    if (nullSampler != VK_NULL_HANDLE) context.DestroySampler(nullSampler);
     pool = VK_NULL_HANDLE;
     views.clear();
     nullSampler = VK_NULL_HANDLE;

@@ -1103,6 +1103,7 @@ struct VulkanDevice::State {
     bool customBorderColor = false;
     std::uint32_t maxCustomBorderColorSamplers = 0;
     std::atomic<std::uint32_t> customBorderColorSamplers{0};
+    std::atomic<std::uint32_t> liveSamplers{0};
     VkSampleCountFlags truncatedCoverageSampleCounts = 0;
     bool mixedAttachmentSamples = false;
     bool fragmentShaderPixelInterlock = false;
@@ -6261,6 +6262,7 @@ Graphics::Context VulkanDevice::buildContext() const {
     context.customBorderColor = state->customBorderColor;
     context.maxCustomBorderColorSamplers = state->maxCustomBorderColorSamplers;
     context.customBorderColorSamplers = &state->customBorderColorSamplers;
+    context.liveSamplers = &state->liveSamplers;
     context.truncatedCoverageSampleCounts = state->truncatedCoverageSampleCounts;
     context.mixedAttachmentSamples = state->mixedAttachmentSamples;
     context.conservativeRasterization = state->conservativeRasterization;
