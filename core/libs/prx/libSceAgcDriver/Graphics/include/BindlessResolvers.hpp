@@ -21,6 +21,7 @@ public:
     bool Unchanged(std::uint64_t address, std::size_t bytes, std::uint64_t generation) override;
     std::uint64_t MappingSerial() override;
     bool Mapped(std::uint64_t address, std::size_t bytes) override;
+    ChangeStamp CurrentStamp() override;
 };
 
 class DriverBindlessResolver final : public BindlessResolver {

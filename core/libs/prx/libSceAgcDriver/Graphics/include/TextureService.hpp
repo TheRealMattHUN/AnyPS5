@@ -114,6 +114,17 @@ public:
     virtual bool Unchanged(std::uint64_t address, std::size_t bytes, std::uint64_t generation) = 0;
     virtual std::uint64_t MappingSerial() = 0;
     virtual bool Mapped(std::uint64_t address, std::size_t bytes) = 0;
+    struct ChangeStamp {
+        std::uint64_t epoch = 0;
+        std::uint64_t proofSerial = 0;
+        std::uint64_t writeGeneration = 0;
+        std::uint64_t unwatchSerial = 0;
+        std::uint64_t forgetSerial = 0;
+        std::uint64_t allocationGeneration = 0;
+        std::uint64_t collectSince = 0;
+        bool operator==(const ChangeStamp&) const = default;
+    };
+    virtual ChangeStamp CurrentStamp() { return {}; }
 };
 
 class TextureService {
@@ -175,7 +186,9 @@ public:
         std::uint64_t onDemandTables = 0;
         std::uint64_t postponedKeys = 0;
         std::uint64_t serves = 0;
+        std::uint64_t fastServes = 0;
         std::uint64_t serveNanoseconds = 0;
+        std::uint64_t fastServeNanoseconds = 0;
         std::uint64_t presentWaits = 0;
         std::uint64_t presentWaitNanoseconds = 0;
         std::uint64_t queued = 0;
@@ -210,6 +223,7 @@ public:
 
     static Options OptionsFromEnvironment(std::uint64_t defaultBudgetBytes);
 
+    std::uint64_t InstanceId() const { return instanceId; }
     BindlessTable& Table() { return table; }
     const BindlessTable& Table() const { return table; }
     std::uint64_t Register(const BindlessTableRegistration& registration);
@@ -219,6 +233,7 @@ public:
     bool Primed(std::uint64_t id) const;
     std::vector<BindlessTableRegistration> Registrations() const;
     bool WaitPrimed(std::uint64_t id, std::uint32_t milliseconds);
+    bool TryServeFast(std::span<const std::uint64_t> ids, Recorder& recorder);
     void Serve(std::span<const std::uint64_t> ids, Recorder& recorder);
     void Publish(Recorder& recorder);
     std::uint64_t PresentSerial(Recorder& recorder);
@@ -299,6 +314,29 @@ private:
         std::size_t operator()(const DeviceImageKeys::Key& key) const noexcept;
     };
     using Lock = std::unique_lock<std::mutex>;
+    struct FastProof {
+        BindlessMemory::ChangeStamp memory;
+        std::uint64_t producer = 0;
+        std::uint64_t releases = 0;
+        std::uint64_t depth = 0;
+        std::uint64_t depthReleased = 0;
+        std::uint64_t multisample = 0;
+        bool operator==(const FastProof&) const = default;
+    };
+    struct ServeSnapshot {
+        std::uint64_t recorderId = 0;
+        std::uint64_t batch = 0;
+        std::uint64_t epoch = 0;
+        std::uint64_t tableMutation = 0;
+        std::uint64_t misses = 0;
+        FastProof proof;
+        std::vector<std::uint64_t> ids;
+    };
+    static constexpr std::size_t FastSnapshots = 8u;
+    bool tableReady(const Tracked& tracked) const { return tracked.state == TableState::Done && tracked.pending.empty(); }
+    void setTableState(Tracked& tracked, TableState state);
+    void markDirty();
+    bool fastProof(FastProof& proof);
 
     void workerLoop();
     TableReadJob beginRead(Tracked& tracked);
@@ -337,13 +375,13 @@ private:
     void enterPhase(InstallPhase next);
     void deferReplacement(const DeviceImageKeys::Key& key, Recorder& recorder);
     std::uint64_t currentBudget();
-    void redecode(Tracked& table, Lock& lock);
+    bool redecode(Tracked& table, Lock& lock);
     void reverify(Tracked& table, Recorder& recorder, Lock& lock);
     void completeSamplers(Tracked& table, Recorder& recorder, Lock& lock, bool afterMisses);
     bool addVariant(SamplerVariants& variants, const DeviceImageKeys::Key& key) const;
     SamplerVariants scanVariants(const Tracked& table) const;
     static std::set<DeviceImageKeys::Key> samplerKeys(const Tracked& table, const SamplerVariants& variants);
-    void revalidateServed(Tracked& table, Recorder& recorder, Lock& lock);
+    bool revalidateServed(Tracked& table, Recorder& recorder, Lock& lock);
     void resolveMisses(Recorder& recorder, Lock& lock);
     void commitMisses(Recorder& recorder, Lock& lock, bool background);
     std::vector<DeviceImageKeys::Key> unresolved(std::span<const DeviceImageMiss> misses);
@@ -357,6 +395,8 @@ private:
     std::size_t queueDepth() const;
     void hostBytes(Counts& counts) const;
 
+    inline static std::atomic<std::uint64_t> nextInstanceId{1};
+    const std::uint64_t instanceId = nextInstanceId.fetch_add(1, std::memory_order_relaxed);
     BindlessTable& table;
     std::shared_ptr<BindlessResolver> resolver;
     std::shared_ptr<BindlessMemory> memory;
@@ -423,10 +463,17 @@ private:
     bool stopping = false;
     bool takingMisses = false;
     std::thread worker;
+    std::atomic<std::uint64_t> fastEpoch{0};
+    std::atomic<std::uint64_t> fastServes{0};
+    std::atomic<std::uint64_t> fastServeNanoseconds{0};
+    std::vector<ServeSnapshot> fastSnapshots;
+    std::size_t unfinishedTables = 0;
+    std::size_t retryProducers = 0;
 };
 
 std::vector<std::pair<std::uint64_t, std::uint64_t>> BindlessReadableRanges(const ShaderRecompiler::RecompileResult& program);
 void PrimeBindlessTables(const Context& context, std::span<const BindlessTableRegistration> tables);
+void SyncBindlessTableWrites(Recorder& recorder, std::span<const BindlessTableRegistration> tables);
 void ServeBindlessTables(const Context& context, Recorder& recorder, std::span<const BindlessTableRegistration> tables);
 std::uint64_t BindlessOldPathNanoseconds();
 void AddBindlessOldPathNanoseconds(std::uint64_t nanoseconds);
