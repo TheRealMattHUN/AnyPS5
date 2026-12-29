@@ -1490,7 +1490,8 @@ void TextureService::commitMisses(Recorder& recorder, Lock& lock, bool backgroun
         if (!serve) serveSerial = 0u;
         enterPhase(InstallPhase::Tables);
     };
-    std::size_t kept = 0;
+    auto lastKept = missBatches.end();
+    const auto nextBatch = [&] { return lastKept == missBatches.end() ? missBatches.begin() : std::next(lastKept); };
     const auto commit = [&](std::list<std::vector<BindlessPrepared>>::iterator batch) {
         const auto before = batch->size();
         const auto account = [&] {
@@ -1506,12 +1507,12 @@ void TextureService::commitMisses(Recorder& recorder, Lock& lock, bool backgroun
         }
         account();
         if (batch->empty()) missBatches.erase(batch);
-        else ++kept;
+        else lastKept = batch;
     };
     try {
         do {
-            while (missBatches.size() > kept) commit(std::next(missBatches.begin(), static_cast<std::ptrdiff_t>(kept)));
-        } while (stageMissedSamplers(lock) || missBatches.size() > kept);
+            while (nextBatch() != missBatches.end()) commit(nextBatch());
+        } while (stageMissedSamplers(lock) || nextBatch() != missBatches.end());
     } catch (...) {
         if (!lock.owns_lock()) lock.lock();
         finish();
