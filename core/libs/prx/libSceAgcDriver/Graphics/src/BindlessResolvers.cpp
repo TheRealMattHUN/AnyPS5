@@ -182,7 +182,8 @@ BindlessMemory::ChangeStamp GuestBindlessMemory::CurrentStamp() {
     const auto epoch = GuestMemory::CollectEpoch();
     if (epoch == 0u || !GuestMemory::WriteWatched()) return {};
     return {epoch, GuestMemory::ProofSerial(), GuestMemory::WriteGeneration(), GuestMemory::UnwatchSerial(),
-            GuestMemory::ForgetSerial(), GuestAllocations::GuestAllocationsGeneration_nid_postfix()};
+            GuestMemory::ForgetSerial(), GuestAllocations::GuestAllocationsGeneration_nid_postfix(),
+            GuestMemory::CollectWalksShared() ? GuestMemory::CollectSince() : 0u};
 }
 
 DriverBindlessResolver::DriverBindlessResolver(const Context& context, InterfaceLookup lookup) : context(context), lookup(lookup != nullptr ? std::move(lookup) : InterfaceLookup(&ShaderRecompiler::ResourceMaterializer::FindBindlessInterface)) {

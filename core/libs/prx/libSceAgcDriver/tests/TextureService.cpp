@@ -577,9 +577,10 @@ public:
         return mappedLocked(address, bytes);
     }
     bool reportChanges = true;
+    std::uint64_t collectSince = 0;
     ChangeStamp CurrentStamp() override {
         if (!reportChanges || onCollect || hookOnRetry || delayedSurface != 0u || failedPresentSurface != 0u || rejectedPresentSpan != 0u) return {};
-        return {changeSerial.load(std::memory_order_acquire)};
+        return {.epoch = changeSerial.load(std::memory_order_acquire), .collectSince = collectSince};
     }
     std::uint64_t Collects() const {
         return collects.load(std::memory_order_relaxed);
@@ -734,7 +735,7 @@ public:
     }
     BindlessPrepared Prepare(const DeviceImageKeys::Key& key) override {
         const auto count = ++prepares;
-        if (std::exchange(settleOnPrepare, false)) {
+        if (settleOnPrepare.exchange(false)) {
             producer.reset();
             producers.clear();
             ++producerSerial;
@@ -910,7 +911,7 @@ public:
     std::uint64_t ownerlessPrepared = 0;
     std::uint64_t ownerlessUnprepared = 0;
     bool refuseWhilePending = false;
-    bool settleOnPrepare = false;
+    std::atomic<bool> settleOnPrepare{false};
     bool settleOnScan = false;
 
 private:
@@ -2982,11 +2983,16 @@ void serveFastPathTests(const Device& device) {
     const auto steady = service.Totals();
     Require(steady.fastServes == primed.fastServes + 1u && fixture.memory->Collects() == collects && fixture.table->Totals().publications == publications,
             "a repeated serve in the same batch did not skip the texture service locks, publication and memory validation");
+    ++fixture.memory->collectSince;
+    AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
+    Require(service.Totals().fastServes == steady.fastServes && fixture.memory->Collects() > collects,
+            "a later collection ordering point reused an earlier memory observation");
+    const auto beforeWriteCollects = fixture.memory->Collects();
     fixture.records[3u] = {10u, 0x22u, 777u, true};
     fixture.write(3u, true);
     AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);
     const auto rewritten = service.Totals();
-    Require(rewritten.fastServes == steady.fastServes && rewritten.recordsChanged == steady.recordsChanged + 1u && fixture.memory->Collects() > collects,
+    Require(rewritten.fastServes == steady.fastServes && rewritten.recordsChanged == steady.recordsChanged + 1u && fixture.memory->Collects() > beforeWriteCollects,
             "a guest write did not keep the next serve off the fast path and re-decode the table");
     const auto afterRewriteCollects = fixture.memory->Collects();
     AgcDriver::Graphics::ServeBindlessTables(serving, recorder, tables);

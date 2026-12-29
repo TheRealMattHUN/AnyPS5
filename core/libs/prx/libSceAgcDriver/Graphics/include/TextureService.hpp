@@ -121,6 +121,7 @@ public:
         std::uint64_t unwatchSerial = 0;
         std::uint64_t forgetSerial = 0;
         std::uint64_t allocationGeneration = 0;
+        std::uint64_t collectSince = 0;
         bool operator==(const ChangeStamp&) const = default;
     };
     virtual ChangeStamp CurrentStamp() { return {}; }
