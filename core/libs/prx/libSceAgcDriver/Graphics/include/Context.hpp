@@ -147,6 +147,11 @@ private:
     VkResult result;
 };
 
+class SamplerCreationError : public VulkanCallError {
+public:
+    using VulkanCallError::VulkanCallError;
+};
+
 inline void Check(VkResult result, const char* operation) {
     if (result == VK_ERROR_DEVICE_LOST) ReportDeviceLost();
     if (result != VK_SUCCESS) throw VulkanCallError(result, operation);
@@ -456,6 +461,25 @@ struct Context {
     PFN_vkGetPhysicalDeviceImageFormatProperties2 imageFormatProperties2 = nullptr;
     StorageImageFormatCache* storageImageFormats = nullptr;
     bool imageViewFormatReinterpretation = true;
+    std::atomic<std::uint32_t>* liveSamplers = nullptr;
+
+    VkResult CreateSampler(const VkSamplerCreateInfo& info, VkSampler& sampler) const {
+        const auto create = Function<PFN_vkCreateSampler>("vkCreateSampler");
+        if (liveSamplers != nullptr && liveSamplers->fetch_add(1) >= limits.maxSamplerAllocationCount) {
+            liveSamplers->fetch_sub(1);
+            return VK_ERROR_TOO_MANY_OBJECTS;
+        }
+        VkSampler handle = VK_NULL_HANDLE;
+        const auto result = create(device, &info, nullptr, &handle);
+        if (result == VK_SUCCESS) sampler = handle;
+        else if (liveSamplers != nullptr) liveSamplers->fetch_sub(1);
+        return result;
+    }
+
+    void DestroySampler(VkSampler sampler) const {
+        Function<PFN_vkDestroySampler>("vkDestroySampler")(device, sampler, nullptr);
+        if (liveSamplers != nullptr) liveSamplers->fetch_sub(1);
+    }
 
     template<typename TFunction>
     TFunction Function(FunctionName name) const {
